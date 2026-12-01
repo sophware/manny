@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks the shell setup in real interactive shells: that a suggested command
-# lands on the prompt, that it does not run until Enter is pressed, and that
-# pipes still get plain output.
+# reaches the prompt (typed onto it in zsh and fish, one Up away in bash), that
+# it does not run until Enter is pressed, and that pipes still get plain output.
 #
 # Each shell runs inside tmux and talks to tests/mock_api.py instead of the
 # real API. Needs tmux and python3, and tests whichever of bash, zsh and fish
@@ -106,6 +106,7 @@ MANNY_BASE_URL=http://127.0.0.1:$(cat "$work/port") $command"
 # What the prompt looks like with a command waiting on it.
 filled() { printf '%s%s' "$prompt" "$1"; }
 
+# zsh and fish type the command onto the prompt.
 run_checks() {
     local status_var='$?'
     [[ $shell_name == fish ]] && status_var='$status'
@@ -162,25 +163,11 @@ run_checks() {
     keys Enter
     last_line "a new prompt after running it" "${prompt% }"
     line "your own shell runs it, alias and all" "alias ran in /tmp"
-
-    # bash fills the prompt from the terminal's answer to a status query. A
-    # prompt that is slow to draw used to let that answer show up as ^[[0n.
-    if [[ $shell_name == bash ]]; then
-        fresh "slow prompt"
-        keys "PROMPT_COMMAND='sleep 0.3; echo'" Enter
-        keys "manny show disk usage" Enter
-        last_line "a slow prompt still gets the command" "$(filled 'echo asked: show disk usage')"
-        line "and the terminal's answer is not shown" '^[[0n' no
-        keys C-u
-        keys "unset PROMPT_COMMAND; stty -a | tr -s ';\n' '  ' | grep -q ' echo ' && echo echo=on || echo echo=off" Enter
-        last_line "a new prompt after checking echo" "${prompt% }"
-        line "and echo is still on" "echo=on"
-    fi
 }
 
-# An older bash cannot reach the prompt, so the command goes to history.
-run_fallback_checks() {
-    fresh "history fallback"
+# bash prints the command and adds it to history, one Up away.
+run_bash_checks() {
+    fresh "one command"
     keys "manny show disk usage" Enter
     last_line "a new prompt follows" "${prompt% }"
     line "the command is printed" "echo asked: show disk usage"
@@ -188,11 +175,72 @@ run_fallback_checks() {
     line "and has not run" "asked: show disk usage" no
     keys Up
     last_line "Up brings it to the prompt" "$(filled 'echo asked: show disk usage')"
+    keys Enter
+    last_line "Enter leaves a new prompt" "${prompt% }"
+    line "Enter runs it" "asked: show disk usage"
+
+    fresh "choosing"
+    keys "manny -3 list things" Enter
+    last_line "three commands are listed" "Press 1-3 to choose, Enter for 1, q to cancel"
+    keys 2
+    last_line "pressing 2 gives a new prompt" "${prompt% }"
+    line "the second is printed" "echo second 'choice'"
+    line "and has not run" "second choice" no
+    keys Up
+    last_line "Up brings the second to the prompt" "$(filled "echo second 'choice'")"
+
+    fresh "cancelling"
+    keys "manny -3 list things" Enter
+    last_line "three commands are listed again" "Press 1-3 to choose, Enter for 1, q to cancel"
+    keys q
+    last_line "q leaves an empty prompt" "${prompt% }"
+    keys 'echo status=$?' Enter
+    last_line "a new prompt after the status" "${prompt% }"
+    line "q exits with 130" "status=130"
+
+    fresh "typing ahead"
+    keys "manny slow thing" Enter Enter Enter
+    sleep 2
+    last_line "Enter pressed early leaves an empty prompt" "${prompt% }"
+    line "the command is printed" "echo asked: slow thing"
+    line "and nothing ran" "asked: slow thing" no
+
+    fresh "a question back"
+    keys "manny vague" Enter
+    last_line "a question back leaves the prompt empty" "${prompt% }"
+    line "and is shown" "manny: Which folder do you mean?"
 
     fresh "pipes"
     keys "manny piped | cat" Enter
     last_line "a pipe leaves the prompt empty" "${prompt% }"
     line "and gets the plain command" "echo asked: piped"
+
+    # Rewriting the line from a key binding came with bash 4.
+    if "$shell" -c '((BASH_VERSINFO[0] >= 4))'; then
+        fresh "Ctrl+G"
+        keys "count the files"
+        keys C-g
+        last_line "Ctrl+G turns the line into the command" "$(filled 'echo asked: count the files')"
+        line "and it has not run" "asked: count the files" no
+    fi
+
+    fresh "own shell"
+    keys "manny cdtmp" Enter
+    last_line "a new prompt after a cd and an alias" "${prompt% }"
+    keys Up Enter
+    last_line "a new prompt after running them" "${prompt% }"
+    line "your own shell runs it, alias and all" "alias ran in /tmp"
+
+    # A prompt that takes a while to draw (starship, say) used to show a
+    # stray ^[[0n line when the command was put on the prompt.
+    fresh "slow prompt"
+    keys "PROMPT_COMMAND='sleep 0.3; echo'" Enter
+    keys "manny show disk usage" Enter
+    sleep 1
+    last_line "a slow prompt still gets a new prompt" "${prompt% }"
+    line "the command is printed" "echo asked: show disk usage"
+    line "and nothing stray is shown" '^[[0n' no
+    keys "unset PROMPT_COMMAND" Enter
 }
 
 shells=("$@")
@@ -210,9 +258,9 @@ for shell in "${shells[@]}"; do
     fi
     tested=$((tested + 1))
     start_shell "$shell"
-    if [[ $shell_name == bash ]] && ! "$shell" -c '((BASH_VERSINFO[0] >= 5))'; then
-        echo "$shell $("$shell" -c 'echo $BASH_VERSION') (history fallback)"
-        run_fallback_checks
+    if [[ $shell_name == bash ]]; then
+        echo "$shell $("$shell" -c 'echo $BASH_VERSION')"
+        run_bash_checks
     else
         echo "$shell"
         run_checks

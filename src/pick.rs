@@ -89,18 +89,12 @@ impl KeypressMode {
         Some(KeypressMode { fd, saved })
     }
 
-    /// Whether a byte arrives within the given number of milliseconds. The
-    /// byte stays in the queue.
-    fn input_within(&self, ms: i32) -> bool {
-        let mut poll = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd is passed, with a count of one.
-        unsafe { libc::poll(&mut poll, 1, ms) > 0 }
-    }
-
     /// Whether another byte arrives within a moment, as it does for the rest
     /// of an arrow key's sequence but not after Esc pressed alone.
     fn more_follows(&self) -> bool {
-        self.input_within(50)
+        let mut poll = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd is passed, with a count of one.
+        unsafe { libc::poll(&mut poll, 1, 50) > 0 }
     }
 }
 
@@ -123,20 +117,6 @@ pub fn discard_typeahead() {
         // SAFETY: the descriptor is an open terminal for the whole call.
         unsafe { libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH) };
     }
-}
-
-/// Asks the terminal for a status report and leaves its answer, `ESC [ 0 n`,
-/// queued as input for the shell: the bash setup binds that sequence to
-/// putting the command on the prompt. The answer is waited for with echo
-/// off, so it is not shown as `^[[0n` when the shell takes a while to start
-/// reading, as it does with a slow prompt. Returns false when no answer came
-/// within a second.
-pub fn cue_prompt() -> bool {
-    let Some(mut tty) = open_terminal() else { return false };
-    // Entering keypress mode also drops anything typed before now, so the
-    // next byte in is the answer. Leaving it keeps the queue, answer and all.
-    let Some(mode) = KeypressMode::enter(&tty) else { return false };
-    tty.write_all(b"\x1b[5n").is_ok() && mode.input_within(1000)
 }
 
 /// Shows the commands as a numbered list and waits for one keypress.
