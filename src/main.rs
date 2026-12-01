@@ -325,6 +325,14 @@ when the BSD tool cannot do the job.",
 associative arrays, `mapfile`, `${var,,}`, `**` globbing, `|&` and `&>>`.",
         );
     }
+    // Without this, "how much memory is free" reports the "Pages free" count,
+    // which was 127 MB on a 32 GB Mac that memory_pressure called 45% free.
+    notes.push_str(
+        " Free or available memory is not `vm_stat`'s \"Pages free\" alone, which macOS keeps near \
+zero on purpose: for a figure in bytes add the free, inactive, speculative and purgeable \
+pages, with the total from `sysctl -n hw.memsize`; to judge whether memory is short, use the \
+free percentage that `memory_pressure` prints.",
+    );
     notes
 }
 
@@ -853,6 +861,7 @@ mod tests {
         let plain = macos_notes("/bin/zsh", &GnuTools::default());
         assert!(plain.contains("BSD versions") && plain.contains("`sed -i ''`"));
         assert!(!plain.contains("GNU versions are") && !plain.contains("3.2"));
+        assert!(plain.contains("\"Pages free\" alone") && plain.ends_with("`memory_pressure` prints."));
 
         let gnu = GnuTools {
             unprefixed_dirs: vec!["/opt/homebrew/opt/gnu-sed/libexec/gnubin".into()],
