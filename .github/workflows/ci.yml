@@ -30,11 +30,12 @@ jobs:
           env -u MANNY_API_KEY -u ANTHROPIC_API_KEY XDG_CONFIG_HOME="$RUNNER_TEMP" ./target/release/manny list files || code=$?
           test "$code" -eq 3
       - name: Shell setup in bash, zsh and fish
-        # /bin/bash on macOS is 3.2, which gets the history fallback.
+        # On macOS, Homebrew's bash is a current one and /bin/bash is 3.2,
+        # which gets the history fallback.
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
-            brew install tmux fish
-            tests/prompt.sh bash zsh fish /bin/bash
+            brew install tmux fish bash
+            tests/prompt.sh "$(brew --prefix)/bin/bash" zsh fish /bin/bash
           else
             sudo apt-get update
             sudo apt-get install -y tmux zsh fish
