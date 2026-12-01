@@ -10,9 +10,9 @@
 
 __manny_pending=
 
-# Puts the waiting command on the prompt. Readline calls this when the
-# terminal answers the status query that manny() sends below, which is the one
-# way a bash function can reach the prompt that comes after it.
+# Puts the waiting command on the prompt. Readline calls this when it reads
+# the terminal's answer to the status query that manny() has sent, which is
+# the one way a bash function can reach the prompt that comes after it.
 __manny_fill() {
     [[ -n $__manny_pending ]] || return 0
     READLINE_LINE=$__manny_pending
@@ -39,19 +39,30 @@ manny() {
         command manny "$@"
         return
     fi
-    local suggestion
-    suggestion=$(command manny --pick "$@") || return
-    [[ -n $suggestion ]] || return 0
+    # On bash 5 the command reaches the prompt through a cue: manny asks the
+    # terminal for a status report and leaves the answer queued as input,
+    # and __manny_fill, bound to that answer, puts the command on the line.
+    local cue=()
     if ((BASH_VERSINFO[0] >= 5)) && [[ ${TERM:-dumb} != dumb ]]; then
+        cue=(--cue)
+    fi
+    local suggestion status
+    suggestion=$(command manny --pick "${cue[@]}" "$@")
+    status=$?
+    [[ -n $suggestion ]] || return $status
+    if ((status == 0)) && ((${#cue[@]})); then
         __manny_pending=$suggestion
-        printf '\e[5n'
-    else
-        # The prompt cannot be relied on here (an older bash, or a terminal
-        # that answers no queries), so the command goes into history instead.
+        return 0
+    fi
+    # The prompt cannot be reached (an older bash, a terminal that gave no
+    # cue), so the command goes into history instead.
+    if ((status == 0 || status == 6)); then
         printf '%s\n' "$suggestion"
         history -s -- "$suggestion"
         printf 'Press Up to edit or run it.\n' >&2
+        return 0
     fi
+    return $status
 }
 
 if [[ $- == *i* ]] && ((BASH_VERSINFO[0] >= 5)); then

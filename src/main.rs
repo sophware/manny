@@ -39,6 +39,9 @@ OPTIONS:
                            (1 to 9). -3 is short for -n 3
         --pick             Choose between several commands with a keypress and
                            print only that one. The shell setup uses this
+        --cue              With --pick: also leave a cue in the terminal's
+                           input, which the bash setup turns into the command
+                           on the prompt. Exit code 6 if the terminal gave none
         --shell-init <SH>  Print the setup script for bash, zsh or fish
     -h, --help             Show this help
     -V, --version          Show the version
@@ -148,6 +151,9 @@ struct Cli {
     /// The shell integration is reading stdout and will put what it finds on
     /// the prompt, so only a command may go there.
     pick: bool,
+    /// Leave the terminal's answer to a status query in its input, which is
+    /// how the bash setup learns that the command is ready for the prompt.
+    cue: bool,
 }
 
 fn parse_choices(value: &str) -> Result<usize, Failure> {
@@ -161,6 +167,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Failure> {
     let mut model = None;
     let mut choices = 1;
     let mut pick = false;
+    let mut cue = false;
     let mut words: Vec<&str> = Vec::new();
     let mut i = 0;
     let mut options_done = false;
@@ -171,17 +178,19 @@ fn parse_args(args: &[String]) -> Result<Cli, Failure> {
         } else if arg == "--" {
             options_done = true;
         } else if arg == "-h" || arg == "--help" {
-            return Ok(Cli { invocation: Invocation::Help, pick });
+            return Ok(Cli { invocation: Invocation::Help, pick, cue });
         } else if arg == "-V" || arg == "--version" {
-            return Ok(Cli { invocation: Invocation::Version, pick });
+            return Ok(Cli { invocation: Invocation::Version, pick, cue });
         } else if arg == "--pick" {
             pick = true;
+        } else if arg == "--cue" {
+            cue = true;
         } else if arg == "--shell-init" {
             i += 1;
             let shell = args.get(i).ok_or_else(|| Failure::usage("--shell-init needs bash, zsh or fish"))?;
-            return Ok(Cli { invocation: Invocation::ShellInit(shell.clone()), pick });
+            return Ok(Cli { invocation: Invocation::ShellInit(shell.clone()), pick, cue });
         } else if let Some(shell) = arg.strip_prefix("--shell-init=") {
-            return Ok(Cli { invocation: Invocation::ShellInit(shell.to_string()), pick });
+            return Ok(Cli { invocation: Invocation::ShellInit(shell.to_string()), pick, cue });
         } else if arg == "-n" || arg == "--choices" {
             i += 1;
             let value = args.get(i).ok_or_else(|| Failure::usage(format!("{arg} needs a number")))?;
@@ -207,7 +216,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Failure> {
     if question.is_empty() {
         return Err(Failure::usage("nothing to ask. Try: manny find files bigger than 1GB in my home folder"));
     }
-    Ok(Cli { invocation: Invocation::Ask { question, model, choices }, pick })
+    Ok(Cli { invocation: Invocation::Ask { question, model, choices }, pick, cue })
 }
 
 fn shell_init(shell: &str) -> Result<&'static str, Failure> {
@@ -644,7 +653,10 @@ fn ask(
     extract_command(&response)
 }
 
-fn run() -> Result<(), Failure> {
+/// Exit code for a command that was printed without the cue --cue asked for.
+const CUE_UNANSWERED: u8 = 6;
+
+fn run() -> Result<ExitCode, Failure> {
     let started = Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
     let cli = parse_args(&args)?;
@@ -654,15 +666,15 @@ fn run() -> Result<(), Failure> {
     let (question, model_flag, choices) = match cli.invocation {
         Invocation::Help => {
             inform(HELP);
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Invocation::Version => {
             inform(concat!("manny ", env!("CARGO_PKG_VERSION")));
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Invocation::ShellInit(shell) => {
             inform(shell_init(&shell)?.trim_end());
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Invocation::Ask { question, model, choices } => (question, model, choices),
     };
@@ -688,7 +700,7 @@ fn run() -> Result<(), Failure> {
         for command in &commands {
             println!("{command}");
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     // One line starting with `#` is manny saying what it needs to know. It
@@ -696,7 +708,7 @@ fn run() -> Result<(), Failure> {
     if let [note] = commands.as_slice() {
         if let Some(note) = note.strip_prefix('#').filter(|note| !note.contains('\n')) {
             eprintln!("manny: {}", note.trim());
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
     }
     let chosen = if commands.len() > 1 {
@@ -710,12 +722,17 @@ fn run() -> Result<(), Failure> {
         0
     };
     println!("{}", commands[chosen]);
-    Ok(())
+    // The bash setup waits for the cue before it hands the prompt over. With
+    // no cue from the terminal it puts the command in history instead.
+    if cli.cue && !pick::cue_prompt() {
+        return Ok(ExitCode::from(CUE_UNANSWERED));
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(failure) => {
             if !failure.message.is_empty() {
                 eprintln!("manny: {}", failure.message);
@@ -736,7 +753,7 @@ mod tests {
     fn asking(question: &str, model: Option<&str>, choices: usize, pick: bool) -> Cli {
         let invocation =
             Invocation::Ask { question: question.into(), model: model.map(str::to_string), choices };
-        Cli { invocation, pick }
+        Cli { invocation, pick, cue: false }
     }
 
     #[test]
@@ -781,8 +798,21 @@ mod tests {
     #[test]
     fn pick_is_remembered_for_help_and_version_too() {
         assert_eq!(parse_args(&args(&["--pick", "-3", "hi"])).unwrap(), asking("hi", None, 3, true));
-        assert_eq!(parse_args(&args(&["--pick", "--help"])).unwrap(), Cli { invocation: Invocation::Help, pick: true });
-        assert_eq!(parse_args(&args(&["-V"])).unwrap(), Cli { invocation: Invocation::Version, pick: false });
+        assert_eq!(
+            parse_args(&args(&["--pick", "--help"])).unwrap(),
+            Cli { invocation: Invocation::Help, pick: true, cue: false }
+        );
+        assert_eq!(
+            parse_args(&args(&["-V"])).unwrap(),
+            Cli { invocation: Invocation::Version, pick: false, cue: false }
+        );
+    }
+
+    #[test]
+    fn cue_is_a_flag_of_its_own() {
+        let parsed = parse_args(&args(&["--pick", "--cue", "hi"])).unwrap();
+        assert_eq!(parsed, Cli { cue: true, ..asking("hi", None, 1, true) });
+        assert!(!parse_args(&args(&["--pick", "hi"])).unwrap().cue);
     }
 
     #[test]
