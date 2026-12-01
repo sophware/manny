@@ -4,9 +4,10 @@
 //! to stdout and everything else to stderr, so `$(manny ...)` is safe to use.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -150,9 +151,16 @@ fn parse_args(args: &[String]) -> Result<Invocation, Failure> {
     Ok(Invocation::Ask { question, model })
 }
 
-/// The distribution name from /etc/os-release, so answers use the right
-/// package manager and paths.
+/// The system's name, so answers use the right package manager, paths and
+/// flags: the distribution from /etc/os-release on Linux, or macOS and its
+/// version.
 fn distro() -> String {
+    if cfg!(target_os = "macos") {
+        return match macos_version() {
+            Some(version) => format!("macOS {version}"),
+            None => "macOS".to_string(),
+        };
+    }
     let text = fs::read_to_string("/etc/os-release").unwrap_or_default();
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("PRETTY_NAME=") {
@@ -162,12 +170,104 @@ fn distro() -> String {
     "Linux".to_string()
 }
 
+/// The macOS version as `sw_vers` reports it, such as `15.1`.
+fn macos_version() -> Option<String> {
+    let output = Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok()?;
+    let version = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (output.status.success() && !version.is_empty()).then_some(version)
+}
+
 fn shell() -> String {
     env::var("SHELL")
         .ok()
         .and_then(|path| path.rsplit('/').next().map(str::to_string))
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "bash".to_string())
+        // With SHELL unset, assume the system's default shell.
+        .unwrap_or_else(|| if cfg!(target_os = "macos") { "zsh" } else { "bash" }.to_string())
+}
+
+/// One marker per GNU package that Homebrew and MacPorts install under a
+/// `g` name: coreutils, sed, findutils, grep, awk and tar.
+const GNU_MARKERS: [&str; 6] = ["gls", "gsed", "gfind", "ggrep", "gawk", "gtar"];
+
+/// GNU tools installed beside the BSD ones that macOS ships.
+#[derive(Debug, Default, PartialEq)]
+struct GnuTools {
+    /// `gnubin` directories ahead of /usr/bin on PATH. The tools in them are
+    /// GNU versions under the usual names, so `sed` there is GNU sed.
+    unprefixed_dirs: Vec<String>,
+    /// Markers found on PATH, in the order of `GNU_MARKERS`.
+    prefixed: Vec<&'static str>,
+}
+
+fn find_gnu_tools(path: &OsStr, exists: impl Fn(&Path) -> bool) -> GnuTools {
+    let dirs: Vec<PathBuf> = env::split_paths(path).filter(|dir| dir.is_absolute()).collect();
+    let system = dirs
+        .iter()
+        .position(|dir| dir == Path::new("/usr/bin") || dir == Path::new("/bin"))
+        .unwrap_or(dirs.len());
+    GnuTools {
+        unprefixed_dirs: dirs[..system]
+            .iter()
+            .filter(|dir| dir.ends_with("libexec/gnubin") && exists(dir))
+            .map(|dir| dir.display().to_string())
+            .collect(),
+        prefixed: GNU_MARKERS
+            .into_iter()
+            .filter(|name| dirs.iter().any(|dir| exists(&dir.join(name))))
+            .collect(),
+    }
+}
+
+/// What Claude needs to know to write commands that work on macOS, where
+/// the standard tools are BSD ones and many GNU options do not exist.
+fn macos_notes(shell_path: &str, gnu: &GnuTools) -> String {
+    let mut notes = String::from(
+        "macOS ships the BSD versions of the standard tools, not the GNU ones, so write only \
+options that the macOS man pages document: for example `sed -i ''` rather than `sed -i`, \
+`stat -f` rather than `stat -c`, `date -v` rather than `date -d`, and `du -d 1` rather than \
+`du --max-depth=1`. Where Linux and macOS use different tools for a job, use the macOS one.",
+    );
+    if !gnu.unprefixed_dirs.is_empty() {
+        notes.push_str(&format!(
+            " The exception is whatever is in {}, ahead of /usr/bin on their PATH: those \
+tools are the GNU versions under their usual names and take GNU options.",
+            gnu.unprefixed_dirs.join(" and ")
+        ));
+    }
+    if !gnu.prefixed.is_empty() {
+        let names: Vec<String> = gnu
+            .prefixed
+            .iter()
+            .map(|name| match *name {
+                "gls" => "the GNU coreutils with a `g` prefix (`gls`, `gdate`, `gstat` and the rest)".to_string(),
+                "gfind" => "`gfind` and `gxargs`".to_string(),
+                name => format!("`{name}`"),
+            })
+            .collect();
+        notes.push_str(&format!(
+            " GNU versions are also installed under their own names: {}. Use one of them only \
+when the BSD tool cannot do the job.",
+            names.join(", ")
+        ));
+    }
+    if shell_path == "/bin/bash" {
+        notes.push_str(
+            " Their bash is the 3.2 that comes with macOS, so avoid what bash 4 added, such as \
+associative arrays, `mapfile`, `${var,,}`, `**` globbing, `|&` and `&>>`.",
+        );
+    }
+    notes
+}
+
+/// Notes for the system prompt that only apply on some systems.
+fn platform_notes() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let path = env::var_os("PATH").unwrap_or_default();
+    let shell_path = env::var("SHELL").unwrap_or_default();
+    Some(macos_notes(&shell_path, &find_gnu_tools(&path, |file| file.exists())))
 }
 
 fn system_prompt(distro: &str, shell: &str) -> String {
@@ -308,7 +408,12 @@ fn ask(question: &str, model: &str, api_key: &str, base_url: &str) -> Result<Str
         .user_agent(concat!("manny/", env!("CARGO_PKG_VERSION")))
         .build();
     let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-    let body = request_body(model, &system_prompt(&distro(), &shell()), question);
+    let mut system = system_prompt(&distro(), &shell());
+    if let Some(notes) = platform_notes() {
+        system.push_str("\n\n");
+        system.push_str(&notes);
+    }
+    let body = request_body(model, &system, question);
 
     // One retry covers a dropped connection or a brief overload without
     // making a real outage feel like a hang.
@@ -412,6 +517,72 @@ mod tests {
             config,
             Config { api_key: Some("sk-test".into()), model: Some("claude-sonnet-5-5".into()) }
         );
+    }
+
+    #[test]
+    fn finds_gnu_tools_on_path() {
+        let path = OsStr::new(
+            "/opt/homebrew/opt/gnu-sed/libexec/gnubin:/opt/homebrew/bin:bin:/usr/bin:/bin:\
+/opt/homebrew/opt/coreutils/libexec/gnubin",
+        );
+        let installed = [
+            "/opt/homebrew/opt/gnu-sed/libexec/gnubin",
+            "/opt/homebrew/opt/coreutils/libexec/gnubin",
+            "/opt/homebrew/bin/gsed",
+            "/opt/homebrew/bin/gls",
+            "bin/gawk",
+        ];
+        let tools = find_gnu_tools(path, |file| installed.iter().any(|known| file == Path::new(known)));
+        // The coreutils directory comes after /usr/bin, so `ls` is still the BSD one.
+        assert_eq!(
+            tools,
+            GnuTools {
+                unprefixed_dirs: vec!["/opt/homebrew/opt/gnu-sed/libexec/gnubin".into()],
+                prefixed: vec!["gls", "gsed"],
+            }
+        );
+        assert_eq!(find_gnu_tools(path, |_| false), GnuTools::default());
+        assert_eq!(find_gnu_tools(OsStr::new(""), |_| true), GnuTools::default());
+    }
+
+    #[test]
+    fn macos_notes_cover_bsd_tools_gnu_extras_and_old_bash() {
+        let plain = macos_notes("/bin/zsh", &GnuTools::default());
+        assert!(plain.contains("BSD versions") && plain.contains("`sed -i ''`"));
+        assert!(!plain.contains("GNU versions are") && !plain.contains("3.2"));
+
+        let gnu = GnuTools {
+            unprefixed_dirs: vec!["/opt/homebrew/opt/gnu-sed/libexec/gnubin".into()],
+            prefixed: vec!["gls", "gsed", "gfind"],
+        };
+        let full = macos_notes("/bin/bash", &gnu);
+        assert!(full.contains("whatever is in /opt/homebrew/opt/gnu-sed/libexec/gnubin, ahead of"));
+        assert!(full.contains("`gdate`") && full.contains("`gsed`, `gfind` and `gxargs`."));
+        assert!(full.contains("bash is the 3.2"));
+
+        // A newer bash from Homebrew is not held to 3.2.
+        assert!(!macos_notes("/opt/homebrew/bin/bash", &GnuTools::default()).contains("3.2"));
+    }
+
+    #[test]
+    fn only_macos_gets_platform_notes() {
+        assert_eq!(platform_notes().is_some(), cfg!(target_os = "macos"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detects_this_mac() {
+        let started = std::time::Instant::now();
+        let version = macos_version().expect("sw_vers should report a version");
+        let took = started.elapsed();
+        assert!(
+            version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+            "unexpected version {version:?}"
+        );
+        assert_eq!(distro(), format!("macOS {version}"));
+        // Shown by `cargo test -- --nocapture`, to see what Claude is told here.
+        println!("sw_vers took {took:?}. system: {}, shell: {}", distro(), shell());
+        println!("{}", platform_notes().unwrap());
     }
 
     #[test]

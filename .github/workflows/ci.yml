@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --locked -- --nocapture
+      - name: Run the binary
+        run: |
+          ./target/release/manny --version
+          # No key: manny must stop with exit code 3 before going online.
+          code=0
+          env -u MANNY_API_KEY -u ANTHROPIC_API_KEY XDG_CONFIG_HOME="$RUNNER_TEMP" ./target/release/manny list files || code=$?
+          test "$code" -eq 3
+      - name: Reach the API
+        # A made-up key gets as far as the API's own refusal, which shows that
+        # system detection, TLS and the request all work on this platform.
+        run: |
+          code=0
+          MANNY_API_KEY=not-a-real-key ./target/release/manny list files 2> err.txt || code=$?
+          cat err.txt
+          test "$code" -eq 5
+          grep -q "API key was rejected" err.txt
