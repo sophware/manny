@@ -8,8 +8,10 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls_platform_verifier::BuilderVerifierExt;
 use serde_json::{json, Value};
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -457,12 +459,28 @@ fn timing_line(response: &Value, api: Duration, total: Duration) -> String {
     )
 }
 
+/// HTTPS settings that have the operating system check the server's
+/// certificate, so an authority the machine trusts (a company proxy's, say)
+/// is trusted here too. Loading the system's root certificates up front gives
+/// the same trust, but on macOS that costs about 180 ms on every run.
+fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
+    Ok(rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        .with_safe_default_protocol_versions()?
+        .with_platform_verifier()?
+        .with_no_client_auth())
+}
+
 fn ask(question: &str, model: &str, api_key: &str, base_url: &str, started: Instant) -> Result<String, Failure> {
-    let agent = ureq::AgentBuilder::new()
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(60))
-        .user_agent(concat!("manny/", env!("CARGO_PKG_VERSION")))
-        .build();
+        .user_agent(concat!("manny/", env!("CARGO_PKG_VERSION")));
+    // If the system verifier cannot be set up, ureq's own default still checks
+    // certificates, against the Mozilla roots built into the binary.
+    if let Ok(config) = tls_config() {
+        builder = builder.tls_config(Arc::new(config));
+    }
+    let agent = builder.build();
     let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
     let mut system = system_prompt(&distro(), &shell());
     if let Some(notes) = platform_notes() {
@@ -714,6 +732,11 @@ mod tests {
             timing_line(&response, Duration::from_millis(512), Duration::from_millis(517)),
             "timing api_ms=512 total_ms=517 model=claude-haiku-5-5 input_tokens=280 output_tokens=12 thinking_tokens=3"
         );
+    }
+
+    #[test]
+    fn system_certificate_checking_can_be_set_up() {
+        assert!(tls_config().is_ok());
     }
 
     #[test]
