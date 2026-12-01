@@ -102,6 +102,21 @@ impl KeypressMode {
     fn more_follows(&self) -> bool {
         self.input_within(50)
     }
+
+    /// Puts the terminal back with the queued input kept and never shown.
+    /// macOS runs queued input through the line discipline again when
+    /// line-at-a-time mode returns, and echoes it then if echo is on. So
+    /// that mode returns first with echo still off, a poll makes macOS do
+    /// its re-run now, and echo comes back last, on its own, which queues
+    /// nothing again. On Linux the steps are harmless.
+    fn leave_keeping_input(self) {
+        let mut quiet = self.saved;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: `quiet` is a complete termios copied from the saved one.
+        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &quiet) };
+        self.input_within(0);
+        // Dropping `self` restores the saved settings, echo included.
+    }
 }
 
 impl Drop for KeypressMode {
@@ -134,9 +149,11 @@ pub fn discard_typeahead() {
 pub fn cue_prompt() -> bool {
     let Some(mut tty) = open_terminal() else { return false };
     // Entering keypress mode also drops anything typed before now, so the
-    // next byte in is the answer. Leaving it keeps the queue, answer and all.
+    // next byte in is the answer.
     let Some(mode) = KeypressMode::enter(&tty) else { return false };
-    tty.write_all(b"\x1b[5n").is_ok() && mode.input_within(1000)
+    let answered = tty.write_all(b"\x1b[5n").is_ok() && mode.input_within(1000);
+    mode.leave_keeping_input();
+    answered
 }
 
 /// Shows the commands as a numbered list and waits for one keypress.
