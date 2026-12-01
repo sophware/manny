@@ -11,8 +11,8 @@ manny sends your request to Claude through the Anthropic API and prints one
 command. It never runs anything. The command goes to stdout and errors go to
 stderr, so `$(manny ...)` works in scripts.
 
-With one line in your shell's startup file, the command is [typed onto your
-prompt](#on-your-prompt) instead, ready to edit or run.
+With one line in your shell's startup file, the command is [one keypress
+away](#on-your-prompt) instead, ready to edit or run.
 
 It runs on Linux and macOS, and needs a network connection and an Anthropic
 API key. HTTPS certificates are checked against your system's certificate
@@ -68,16 +68,26 @@ Add one line to your shell's startup file and open a new terminal:
 | zsh | `~/.zshrc` | `eval "$(manny --shell-init zsh)"` |
 | fish | `~/.config/fish/config.fish` | `manny --shell-init fish \| source` |
 
-After that, the command manny suggests is typed onto your next prompt:
+After that, in bash the command manny suggests goes into your history, so Up
+brings it to the prompt:
+
+```console
+$ manny show disk usage of each folder here, biggest first
+du -h --max-depth=1 . | sort -hr
+Press Up to edit or run it.
+$ du -h --max-depth=1 . | sort -hr▌
+```
+
+In zsh and fish it is typed straight onto your next prompt:
 
 ```console
 $ manny show disk usage of each folder here, biggest first
 $ du -h --max-depth=1 . | sort -hr▌
 ```
 
-Nothing has run yet. Press Enter to run it, edit it first, or press Ctrl+C to
-drop it. Your own shell runs it, so `cd`, aliases and history work as if you
-had typed it yourself.
+Either way nothing has run yet. Press Enter to run it, edit it first, or press
+Ctrl+C to drop it. Your own shell runs it, so `cd`, aliases and history work
+as if you had typed it yourself.
 
 To choose between several, ask for a number of them:
 
@@ -89,7 +99,7 @@ $ manny -3 what is using port 8080
 Press 1-3 to choose, Enter for 1, q to cancel
 ```
 
-The one you pick lands on your prompt in the same way. Asking for several
+The one you pick reaches your prompt in the same way. Asking for several
 takes a little longer than asking for one.
 
 **Ctrl+G** does the same from the prompt itself: type the request there, press
@@ -101,12 +111,10 @@ Good to know:
 - Keys you press while the answer is on its way are thrown away, so an Enter
   pressed too early cannot run a command you have not read.
 - Pipes, scripts and `$(manny ...)` still get the plain command.
-- bash 5 or newer puts the command on the prompt by asking the terminal a
-  status question, which every common terminal and tmux answer within a
-  millisecond or so. In an older bash (the `/bin/bash` on macOS is 3.2), and
-  when the terminal gives no answer within a second, manny prints the
-  command and adds it to history instead: press Up to get it. Ctrl+G needs
-  bash 4 or newer.
+- bash takes the history route because filling its prompt from outside
+  readline is unreliable: on macOS and with a prompt that takes a moment to
+  draw, stray characters showed up. Ctrl+G needs bash 4 or newer; the
+  `/bin/bash` on macOS is 3.2, Homebrew's is current.
 - In zsh the setup also stops `?` and `*` in a request from being expanded,
   so `manny what is my ip?` works.
 
@@ -117,7 +125,6 @@ Good to know:
 | `-m`, `--model <ID>` | Claude model to ask. Default `claude-opus-5-5`. |
 | `-n`, `--choices <N>` | Ask for up to N different commands, one per line, best first. 1 to 9. `-3` is short for `-n 3`. |
 | `--pick` | When there are several commands, show them as a numbered list on the terminal and print only the one chosen. The shell setup uses this. |
-| `--cue` | With `--pick`: also leave a cue in the terminal's input, which the bash setup turns into the command on the prompt. Exit code 6 if the terminal gave none. |
 | `--shell-init <SHELL>` | Print the setup script for `bash`, `zsh` or `fish`. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the version. |
@@ -166,7 +173,6 @@ alias manny='noglob manny'
 | 3 | no API key |
 | 4 | could not reach the API |
 | 5 | the API returned an error or declined |
-| 6 | a command was printed, but the terminal gave no cue for `--cue` |
 | 130 | you left the list of choices without picking one |
 
 ## How long did that take

@@ -89,33 +89,12 @@ impl KeypressMode {
         Some(KeypressMode { fd, saved })
     }
 
-    /// Whether a byte arrives within the given number of milliseconds. The
-    /// byte stays in the queue.
-    fn input_within(&self, ms: i32) -> bool {
-        let mut poll = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd is passed, with a count of one.
-        unsafe { libc::poll(&mut poll, 1, ms) > 0 }
-    }
-
     /// Whether another byte arrives within a moment, as it does for the rest
     /// of an arrow key's sequence but not after Esc pressed alone.
     fn more_follows(&self) -> bool {
-        self.input_within(50)
-    }
-
-    /// Puts the terminal back with the queued input kept and never shown.
-    /// macOS runs queued input through the line discipline again when
-    /// line-at-a-time mode returns, and echoes it then if echo is on. So
-    /// that mode returns first with echo still off, a poll makes macOS do
-    /// its re-run now, and echo comes back last, on its own, which queues
-    /// nothing again. On Linux the steps are harmless.
-    fn leave_keeping_input(self) {
-        let mut quiet = self.saved;
-        quiet.c_lflag &= !libc::ECHO;
-        // SAFETY: `quiet` is a complete termios copied from the saved one.
-        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &quiet) };
-        self.input_within(0);
-        // Dropping `self` restores the saved settings, echo included.
+        let mut poll = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd is passed, with a count of one.
+        unsafe { libc::poll(&mut poll, 1, 50) > 0 }
     }
 }
 
@@ -138,22 +117,6 @@ pub fn discard_typeahead() {
         // SAFETY: the descriptor is an open terminal for the whole call.
         unsafe { libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH) };
     }
-}
-
-/// Asks the terminal for a status report and leaves its answer, `ESC [ 0 n`,
-/// queued as input for the shell: the bash setup binds that sequence to
-/// putting the command on the prompt. The answer is waited for with echo
-/// off, so it is not shown as `^[[0n` when the shell takes a while to start
-/// reading, as it does with a slow prompt. Returns false when no answer came
-/// within a second.
-pub fn cue_prompt() -> bool {
-    let Some(mut tty) = open_terminal() else { return false };
-    // Entering keypress mode also drops anything typed before now, so the
-    // next byte in is the answer.
-    let Some(mode) = KeypressMode::enter(&tty) else { return false };
-    let answered = tty.write_all(b"\x1b[5n").is_ok() && mode.input_within(1000);
-    mode.leave_keeping_input();
-    answered
 }
 
 /// Shows the commands as a numbered list and waits for one keypress.
