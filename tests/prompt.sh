@@ -162,6 +162,20 @@ run_checks() {
     keys Enter
     last_line "a new prompt after running it" "${prompt% }"
     line "your own shell runs it, alias and all" "alias ran in /tmp"
+
+    # bash fills the prompt from the terminal's answer to a status query. A
+    # prompt that is slow to draw used to let that answer show up as ^[[0n.
+    if [[ $shell_name == bash ]]; then
+        fresh "slow prompt"
+        keys "PROMPT_COMMAND='sleep 0.3; echo'" Enter
+        keys "manny show disk usage" Enter
+        last_line "a slow prompt still gets the command" "$(filled 'echo asked: show disk usage')"
+        line "and the terminal's answer is not shown" '^[[0n' no
+        keys C-u
+        keys "unset PROMPT_COMMAND; stty -a | tr -s ';\n' '  ' | grep -q ' echo ' && echo echo=on || echo echo=off" Enter
+        last_line "a new prompt after checking echo" "${prompt% }"
+        line "and echo is still on" "echo=on"
+    fi
 }
 
 # An older bash cannot reach the prompt, so the command goes to history.

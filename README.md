@@ -102,10 +102,11 @@ Good to know:
   pressed too early cannot run a command you have not read.
 - Pipes, scripts and `$(manny ...)` still get the plain command.
 - bash 5 or newer puts the command on the prompt by asking the terminal a
-  status question, which every common terminal and tmux answer. In an older
-  bash (the `/bin/bash` on macOS is 3.2) and in a terminal that answers
-  nothing (`TERM=dumb`), manny prints the command and adds it to history
-  instead: press Up to get it. Ctrl+G needs bash 4 or newer.
+  status question, which every common terminal and tmux answer within a
+  millisecond or so. In an older bash (the `/bin/bash` on macOS is 3.2), and
+  when the terminal gives no answer within a second, manny prints the
+  command and adds it to history instead: press Up to get it. Ctrl+G needs
+  bash 4 or newer.
 - In zsh the setup also stops `?` and `*` in a request from being expanded,
   so `manny what is my ip?` works.
 
@@ -116,6 +117,7 @@ Good to know:
 | `-m`, `--model <ID>` | Claude model to ask. Default `claude-opus-5-5`. |
 | `-n`, `--choices <N>` | Ask for up to N different commands, one per line, best first. 1 to 9. `-3` is short for `-n 3`. |
 | `--pick` | When there are several commands, show them as a numbered list on the terminal and print only the one chosen. The shell setup uses this. |
+| `--cue` | With `--pick`: also leave a cue in the terminal's input, which the bash setup turns into the command on the prompt. Exit code 6 if the terminal gave none. |
 | `--shell-init <SHELL>` | Print the setup script for `bash`, `zsh` or `fish`. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the version. |
@@ -164,6 +166,7 @@ alias manny='noglob manny'
 | 3 | no API key |
 | 4 | could not reach the API |
 | 5 | the API returned an error or declined |
+| 6 | a command was printed, but the terminal gave no cue for `--cue` |
 | 130 | you left the list of choices without picking one |
 
 ## How long did that take
