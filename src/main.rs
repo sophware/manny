@@ -3,6 +3,8 @@
 //! One request to the Anthropic Messages API per question. The command goes
 //! to stdout and everything else to stderr, so `$(manny ...)` is safe to use.
 
+mod pick;
+
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -19,6 +21,8 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2026-10-21";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const MAX_TOKENS: u32 = 4096;
+/// The picker takes one keypress per choice, so the list stops at 9.
+const MAX_CHOICES: usize = 9;
 
 const HELP: &str = "\
 manny: ask in plain words, get the shell command
@@ -30,9 +34,21 @@ EXAMPLE:
     manny show disk usage of each folder here, biggest first
 
 OPTIONS:
-    -m, --model <ID>   Claude model to ask (default: claude-opus-5-5)
-    -h, --help         Show this help
-    -V, --version      Show the version
+    -m, --model <ID>       Claude model to ask (default: claude-opus-5-5)
+    -n, --choices <N>      Ask for up to N different commands, one per line
+                           (1 to 9). -3 is short for -n 3
+        --pick             Choose between several commands with a keypress and
+                           print only that one. The shell setup uses this
+        --shell-init <SH>  Print the setup script for bash, zsh or fish
+    -h, --help             Show this help
+    -V, --version          Show the version
+
+SHELL SETUP (optional), one line in your shell's startup file:
+    ~/.bashrc                     eval \"$(manny --shell-init bash)\"
+    ~/.zshrc                      eval \"$(manny --shell-init zsh)\"
+    ~/.config/fish/config.fish    manny --shell-init fish | source
+After that, `manny <request>` leaves the command on your prompt to edit or
+run, and Ctrl+G turns the words already on your prompt into a command.
 
 API KEY (first one found wins):
     MANNY_API_KEY, then ANTHROPIC_API_KEY, then `api_key = ...` in
@@ -61,6 +77,11 @@ impl Failure {
     }
     fn api(message: impl Into<String>) -> Self {
         Failure { code: 5, message: message.into() }
+    }
+    /// Leaving the picker without choosing. 130 is what shells report for
+    /// Ctrl+C, and there is nothing to say about it.
+    fn cancelled() -> Self {
+        Failure { code: 130, message: String::new() }
     }
 }
 
@@ -116,11 +137,30 @@ fn env_nonempty(name: &str) -> Option<String> {
 enum Invocation {
     Help,
     Version,
-    Ask { question: String, model: Option<String> },
+    /// Print the setup script for the named shell.
+    ShellInit(String),
+    Ask { question: String, model: Option<String>, choices: usize },
 }
 
-fn parse_args(args: &[String]) -> Result<Invocation, Failure> {
+#[derive(Debug, PartialEq)]
+struct Cli {
+    invocation: Invocation,
+    /// The shell integration is reading stdout and will put what it finds on
+    /// the prompt, so only a command may go there.
+    pick: bool,
+}
+
+fn parse_choices(value: &str) -> Result<usize, Failure> {
+    match value.parse::<usize>() {
+        Ok(count) if (1..=MAX_CHOICES).contains(&count) => Ok(count),
+        _ => Err(Failure::usage(format!("the number of choices must be 1 to {MAX_CHOICES}, not {value}"))),
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<Cli, Failure> {
     let mut model = None;
+    let mut choices = 1;
+    let mut pick = false;
     let mut words: Vec<&str> = Vec::new();
     let mut i = 0;
     let mut options_done = false;
@@ -131,9 +171,25 @@ fn parse_args(args: &[String]) -> Result<Invocation, Failure> {
         } else if arg == "--" {
             options_done = true;
         } else if arg == "-h" || arg == "--help" {
-            return Ok(Invocation::Help);
+            return Ok(Cli { invocation: Invocation::Help, pick });
         } else if arg == "-V" || arg == "--version" {
-            return Ok(Invocation::Version);
+            return Ok(Cli { invocation: Invocation::Version, pick });
+        } else if arg == "--pick" {
+            pick = true;
+        } else if arg == "--shell-init" {
+            i += 1;
+            let shell = args.get(i).ok_or_else(|| Failure::usage("--shell-init needs bash, zsh or fish"))?;
+            return Ok(Cli { invocation: Invocation::ShellInit(shell.clone()), pick });
+        } else if let Some(shell) = arg.strip_prefix("--shell-init=") {
+            return Ok(Cli { invocation: Invocation::ShellInit(shell.to_string()), pick });
+        } else if arg == "-n" || arg == "--choices" {
+            i += 1;
+            let value = args.get(i).ok_or_else(|| Failure::usage(format!("{arg} needs a number")))?;
+            choices = parse_choices(value)?;
+        } else if let Some(value) = arg.strip_prefix("--choices=") {
+            choices = parse_choices(value)?;
+        } else if arg.len() == 2 && matches!(arg.as_bytes()[1], b'1'..=b'9') {
+            choices = parse_choices(&arg[1..])?;
         } else if arg == "-m" || arg == "--model" {
             i += 1;
             let value = args.get(i).ok_or_else(|| Failure::usage(format!("{arg} needs a model id")))?;
@@ -151,7 +207,16 @@ fn parse_args(args: &[String]) -> Result<Invocation, Failure> {
     if question.is_empty() {
         return Err(Failure::usage("nothing to ask. Try: manny find files bigger than 1GB in my home folder"));
     }
-    Ok(Invocation::Ask { question, model })
+    Ok(Cli { invocation: Invocation::Ask { question, model, choices }, pick })
+}
+
+fn shell_init(shell: &str) -> Result<&'static str, Failure> {
+    match shell {
+        "bash" => Ok(include_str!("../shell/manny.bash")),
+        "zsh" => Ok(include_str!("../shell/manny.zsh")),
+        "fish" => Ok(include_str!("../shell/manny.fish")),
+        other => Err(Failure::usage(format!("no setup script for {other}. Choose bash, zsh or fish"))),
+    }
 }
 
 /// The system's name, so answers use the right package manager, paths and
@@ -288,6 +353,17 @@ single line that starts with `# ` and says what you need to know."
     )
 }
 
+/// Added to the system prompt when more than one command was asked for.
+fn choices_prompt(choices: usize) -> String {
+    format!(
+        "\n\nThis time they want a choice, so reply with up to {choices} commands, one per line, best \
+first. Each line is a complete command that does the whole job by itself. Make the lines \
+different approaches, such as another tool or another trade-off between speed and detail, not \
+one command with small changes, and give fewer lines when there are fewer good ways to do it. \
+No numbering, and nothing but the commands."
+    )
+}
+
 /// The fallback parameter is only sent to the models that accept it.
 fn accepts_fallbacks(model: &str) -> bool {
     ["claude-opus-5", "claude-sonnet-5-5", "claude-fable-5", "claude-mythos-5"]
@@ -325,6 +401,40 @@ fn clean_output(text: &str) -> String {
         text = text[1..text.len() - 1].trim();
     }
     text.strip_prefix("$ ").unwrap_or(text).trim().to_string()
+}
+
+/// Drops the `1. ` or `- ` a model may put in front of each line of a list.
+fn strip_list_marker(line: &str) -> &str {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = &line[digits..];
+    if digits > 0 && digits <= 2 {
+        if let Some(command) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return command.trim_start();
+        }
+    }
+    line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).map_or(line, str::trim_start)
+}
+
+/// Splits a reply into the commands on offer, best first. When one command
+/// was asked for the whole reply is that command, as it always was.
+fn split_choices(reply: &str, choices: usize) -> Vec<String> {
+    if choices <= 1 {
+        return vec![reply.to_string()];
+    }
+    let mut commands: Vec<String> = Vec::new();
+    for line in reply.lines() {
+        let command = clean_output(strip_list_marker(line.trim()));
+        if !command.is_empty() && !commands.contains(&command) {
+            commands.push(command);
+        }
+    }
+    // A `# ` line is a note, not something to run. Keep it only when it is
+    // all there is, which is how manny says it needs to know more.
+    if commands.iter().any(|command| !command.starts_with('#')) {
+        commands.retain(|command| !command.starts_with('#'));
+    }
+    commands.truncate(choices);
+    commands
 }
 
 /// Pulls the command out of a Messages API response.
@@ -470,7 +580,14 @@ fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
         .with_no_client_auth())
 }
 
-fn ask(question: &str, model: &str, api_key: &str, base_url: &str, started: Instant) -> Result<String, Failure> {
+fn ask(
+    question: &str,
+    model: &str,
+    api_key: &str,
+    base_url: &str,
+    choices: usize,
+    started: Instant,
+) -> Result<String, Failure> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(60))
@@ -486,6 +603,9 @@ fn ask(question: &str, model: &str, api_key: &str, base_url: &str, started: Inst
     if let Some(notes) = platform_notes() {
         system.push_str("\n\n");
         system.push_str(&notes);
+    }
+    if choices > 1 {
+        system.push_str(&choices_prompt(choices));
     }
     let mut body = request_body(model, &system, question);
 
@@ -519,16 +639,24 @@ fn ask(question: &str, model: &str, api_key: &str, base_url: &str, started: Inst
 fn run() -> Result<(), Failure> {
     let started = Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
-    let (question, model_flag) = match parse_args(&args)? {
+    let cli = parse_args(&args)?;
+    // With --pick, stdout is what lands on the prompt, so text that is not a
+    // command to run goes to the terminal through stderr instead.
+    let inform = |text: &str| if cli.pick { eprintln!("{text}") } else { println!("{text}") };
+    let (question, model_flag, choices) = match cli.invocation {
         Invocation::Help => {
-            println!("{HELP}");
+            inform(HELP);
             return Ok(());
         }
         Invocation::Version => {
-            println!("manny {}", env!("CARGO_PKG_VERSION"));
+            inform(concat!("manny ", env!("CARGO_PKG_VERSION")));
             return Ok(());
         }
-        Invocation::Ask { question, model } => (question, model),
+        Invocation::ShellInit(shell) => {
+            inform(shell_init(&shell)?.trim_end());
+            return Ok(());
+        }
+        Invocation::Ask { question, model, choices } => (question, model, choices),
     };
 
     let config = load_config();
@@ -546,8 +674,34 @@ fn run() -> Result<(), Failure> {
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
     let base_url = env_nonempty("MANNY_BASE_URL").unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
 
-    let command = ask(&question, &model, &api_key, &base_url, started)?;
-    println!("{command}");
+    let reply = ask(&question, &model, &api_key, &base_url, choices, started)?;
+    let commands = split_choices(&reply, choices);
+    if !cli.pick {
+        for command in &commands {
+            println!("{command}");
+        }
+        return Ok(());
+    }
+
+    // One line starting with `#` is manny saying what it needs to know. It
+    // is for reading, so it stays off the prompt.
+    if let [note] = commands.as_slice() {
+        if let Some(note) = note.strip_prefix('#').filter(|note| !note.contains('\n')) {
+            eprintln!("manny: {}", note.trim());
+            return Ok(());
+        }
+    }
+    let chosen = if commands.len() > 1 {
+        match pick::choose(&commands) {
+            pick::Choice::Picked(index) => index,
+            pick::Choice::Cancelled => return Err(Failure::cancelled()),
+            pick::Choice::NoTerminal => 0,
+        }
+    } else {
+        pick::discard_typeahead();
+        0
+    };
+    println!("{}", commands[chosen]);
     Ok(())
 }
 
@@ -555,7 +709,9 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
-            eprintln!("manny: {}", failure.message);
+            if !failure.message.is_empty() {
+                eprintln!("manny: {}", failure.message);
+            }
             ExitCode::from(failure.code)
         }
     }
@@ -569,27 +725,30 @@ mod tests {
         words.iter().map(|w| w.to_string()).collect()
     }
 
+    fn asking(question: &str, model: Option<&str>, choices: usize, pick: bool) -> Cli {
+        let invocation =
+            Invocation::Ask { question: question.into(), model: model.map(str::to_string), choices };
+        Cli { invocation, pick }
+    }
+
     #[test]
     fn joins_words_into_one_question() {
         let parsed = parse_args(&args(&["list", "open", "ports"])).unwrap();
-        assert_eq!(parsed, Invocation::Ask { question: "list open ports".into(), model: None });
+        assert_eq!(parsed, asking("list open ports", None, 1, false));
     }
 
     #[test]
     fn reads_model_flag_in_both_forms() {
         for form in [&["-m", "claude-haiku-5-5", "hi"][..], &["--model=claude-haiku-5-5", "hi"][..]] {
             let parsed = parse_args(&args(form)).unwrap();
-            assert_eq!(
-                parsed,
-                Invocation::Ask { question: "hi".into(), model: Some("claude-haiku-5-5".into()) }
-            );
+            assert_eq!(parsed, asking("hi", Some("claude-haiku-5-5"), 1, false));
         }
     }
 
     #[test]
     fn double_dash_allows_a_question_starting_with_a_dash() {
         let parsed = parse_args(&args(&["--", "-rf", "what does it mean"])).unwrap();
-        assert_eq!(parsed, Invocation::Ask { question: "-rf what does it mean".into(), model: None });
+        assert_eq!(parsed, asking("-rf what does it mean", None, 1, false));
     }
 
     #[test]
@@ -597,6 +756,61 @@ mod tests {
         assert_eq!(parse_args(&args(&[])).unwrap_err().code, 2);
         assert_eq!(parse_args(&args(&["--nope", "x"])).unwrap_err().code, 2);
         assert_eq!(parse_args(&args(&["hi", "--model"])).unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn reads_the_number_of_choices_in_every_form() {
+        for form in [&["-n", "3", "hi"][..], &["--choices", "3", "hi"][..], &["--choices=3", "hi"][..], &["-3", "hi"][..]] {
+            assert_eq!(parse_args(&args(form)).unwrap(), asking("hi", None, 3, false));
+        }
+        for bad in [&["-n", "0", "hi"][..], &["-n", "10", "hi"][..], &["-n", "many", "hi"][..], &["hi", "-n"][..]] {
+            assert_eq!(parse_args(&args(bad)).unwrap_err().code, 2);
+        }
+        // After `--` a dash and a digit are part of the question again.
+        assert_eq!(parse_args(&args(&["--", "-3", "hi"])).unwrap(), asking("-3 hi", None, 1, false));
+    }
+
+    #[test]
+    fn pick_is_remembered_for_help_and_version_too() {
+        assert_eq!(parse_args(&args(&["--pick", "-3", "hi"])).unwrap(), asking("hi", None, 3, true));
+        assert_eq!(parse_args(&args(&["--pick", "--help"])).unwrap(), Cli { invocation: Invocation::Help, pick: true });
+        assert_eq!(parse_args(&args(&["-V"])).unwrap(), Cli { invocation: Invocation::Version, pick: false });
+    }
+
+    #[test]
+    fn shell_init_names_a_shell_and_knows_three() {
+        for form in [&["--shell-init", "zsh"][..], &["--shell-init=zsh"][..]] {
+            assert_eq!(parse_args(&args(form)).unwrap().invocation, Invocation::ShellInit("zsh".into()));
+        }
+        assert_eq!(parse_args(&args(&["--shell-init"])).unwrap_err().code, 2);
+        for shell in ["bash", "zsh", "fish"] {
+            assert!(shell_init(shell).unwrap().contains("command manny --pick"));
+        }
+        assert_eq!(shell_init("tcsh").unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn one_choice_keeps_the_whole_reply() {
+        assert_eq!(split_choices("ls -la\nsecond line", 1), vec!["ls -la\nsecond line"]);
+    }
+
+    #[test]
+    fn several_choices_are_split_cleaned_and_capped() {
+        let reply = "1. du -sh * | sort -hr\n\n2) `ncdu .`\n- du -sh * | sort -hr\n$ ls -lS\n* tree -h";
+        assert_eq!(split_choices(reply, 3), vec!["du -sh * | sort -hr", "ncdu .", "ls -lS"]);
+        // A command may start with digits; only a list marker is removed.
+        assert_eq!(split_choices("7z l FILE\n2to3 -w FILE", 3), vec!["7z l FILE", "2to3 -w FILE"]);
+    }
+
+    #[test]
+    fn a_note_survives_only_when_it_is_the_whole_reply() {
+        assert_eq!(split_choices("# which folder?", 3), vec!["# which folder?"]);
+        assert_eq!(split_choices("# two ways\nls\ntree", 3), vec!["ls", "tree"]);
+    }
+
+    #[test]
+    fn several_choices_are_asked_for_in_the_prompt() {
+        assert!(choices_prompt(3).contains("up to 3 commands, one per line"));
     }
 
     #[test]

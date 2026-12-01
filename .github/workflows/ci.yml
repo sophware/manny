@@ -29,6 +29,18 @@ jobs:
           code=0
           env -u MANNY_API_KEY -u ANTHROPIC_API_KEY XDG_CONFIG_HOME="$RUNNER_TEMP" ./target/release/manny list files || code=$?
           test "$code" -eq 3
+      - name: Shell setup in bash, zsh and fish
+        # On macOS, Homebrew's bash is a current one and /bin/bash is 3.2,
+        # which gets the history fallback.
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install tmux fish bash
+            tests/prompt.sh "$(brew --prefix)/bin/bash" zsh fish /bin/bash
+          else
+            sudo apt-get update
+            sudo apt-get install -y tmux zsh fish
+            tests/prompt.sh bash zsh fish
+          fi
       - name: Reach the API
         # A made-up key gets as far as the API's own refusal, which shows that
         # system detection, TLS and the request all work on this platform.
