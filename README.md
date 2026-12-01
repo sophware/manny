@@ -11,7 +11,9 @@ manny sends your request to Claude through the Anthropic API and prints one
 command. It never runs anything. The command goes to stdout and errors go to
 stderr, so `$(manny ...)` works in scripts.
 
-It needs a network connection and an Anthropic API key.
+It needs a network connection and an Anthropic API key. HTTPS certificates are
+checked against your system's certificate store, so a certificate authority your
+machine trusts (a company proxy's, say) is trusted here too.
 
 ## Install
 
@@ -60,6 +62,16 @@ When a request is too vague to answer, manny prints one line starting with
 | 4 | could not reach the API |
 | 5 | the API returned an error or declined |
 
+## How long did that take
+
+```console
+$ MANNY_TIMING=1 manny count the lines in data.txt
+manny: timing api_ms=452 total_ms=453 model=claude-opus-5-5 input_tokens=285 output_tokens=10 thinking_tokens=0
+wc -l data.txt
+```
+
+The extra line goes to stderr. `model` is the model that answered.
+
 ## Development
 
 ```sh
@@ -68,3 +80,6 @@ cargo test
 
 `MANNY_BASE_URL` points manny at a different API host, which is how the
 request path is tested against a local mock server.
+
+[bench/](bench/README.md) measures manny on lxask's published evaluation sets:
+how often the command is right, and how long it takes from Enter to command.

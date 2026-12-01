@@ -7,7 +7,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -36,6 +36,7 @@ API KEY (first one found wins):
     ~/.config/manny/config
 
 The config file may also set `model = ...`. MANNY_MODEL overrides it.
+MANNY_TIMING=1 also prints how long the answer took and what it used.
 manny only prints commands. It never runs them.";
 
 /// What went wrong, with the exit code that tells scripts which kind it was.
@@ -277,7 +278,31 @@ fn is_retryable(status: u16) -> bool {
     matches!(status, 408 | 409 | 429) || status >= 500
 }
 
-fn send(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value) -> Result<Value, (bool, Failure)> {
+/// Why a request produced no usable reply.
+enum SendError {
+    /// The API answered with an error status.
+    Api { status: u16, body: String },
+    /// Nothing usable came back at all.
+    Network(String),
+}
+
+impl SendError {
+    fn is_retryable(&self) -> bool {
+        match self {
+            SendError::Api { status, .. } => is_retryable(*status),
+            SendError::Network(_) => true,
+        }
+    }
+
+    fn into_failure(self) -> Failure {
+        match self {
+            SendError::Api { status, body } => Failure::api(api_error_message(status, &body)),
+            SendError::Network(message) => Failure::network(message),
+        }
+    }
+}
+
+fn send(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value) -> Result<Value, SendError> {
     let mut request = agent
         .post(url)
         .set("x-api-key", api_key)
@@ -289,41 +314,87 @@ fn send(agent: &ureq::Agent, url: &str, api_key: &str, body: &Value) -> Result<V
     match request.send_json(body) {
         Ok(response) => response
             .into_json::<Value>()
-            .map_err(|e| (true, Failure::network(format!("could not read the API's reply: {e}")))),
+            .map_err(|e| SendError::Network(format!("could not read the API's reply: {e}"))),
         Err(ureq::Error::Status(status, response)) => {
-            let text = response.into_string().unwrap_or_default();
-            Err((is_retryable(status), Failure::api(api_error_message(status, &text))))
+            Err(SendError::Api { status, body: response.into_string().unwrap_or_default() })
         }
-        Err(ureq::Error::Transport(transport)) => Err((
-            true,
-            Failure::network(format!("could not reach the API. Are you online? ({transport})")),
-        )),
+        Err(ureq::Error::Transport(transport)) => {
+            Err(SendError::Network(format!("could not reach the API. Are you online? ({transport})")))
+        }
     }
 }
 
-fn ask(question: &str, model: &str, api_key: &str, base_url: &str) -> Result<String, Failure> {
+/// The request without an optional setting the API just rejected, if that is
+/// what the error says. Older models refuse `effort`, and a model outside the
+/// list in `accepts_fallbacks` may refuse `fallbacks`; neither is needed to
+/// get a command, so the request is worth sending again without it.
+fn without_rejected_setting(body: &Value, status: u16, error_body: &str) -> Option<Value> {
+    if status != 400 {
+        return None;
+    }
+    let message = error_body.to_lowercase();
+    for (word, field) in [("effort", "output_config"), ("fallback", "fallbacks")] {
+        if message.contains(word) && body.get(field).is_some() {
+            let mut trimmed = body.clone();
+            trimmed.as_object_mut()?.remove(field);
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+/// One line for MANNY_TIMING: how long the API took and what the answer used.
+fn timing_line(response: &Value, api: Duration, total: Duration) -> String {
+    let usage = &response["usage"];
+    format!(
+        "timing api_ms={} total_ms={} model={} input_tokens={} output_tokens={} thinking_tokens={}",
+        api.as_millis(),
+        total.as_millis(),
+        response["model"].as_str().unwrap_or("unknown"),
+        usage["input_tokens"].as_u64().unwrap_or(0),
+        usage["output_tokens"].as_u64().unwrap_or(0),
+        usage["output_tokens_details"]["thinking_tokens"].as_u64().unwrap_or(0),
+    )
+}
+
+fn ask(question: &str, model: &str, api_key: &str, base_url: &str, started: Instant) -> Result<String, Failure> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(60))
         .user_agent(concat!("manny/", env!("CARGO_PKG_VERSION")))
         .build();
     let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
-    let body = request_body(model, &system_prompt(&distro(), &shell()), question);
+    let mut body = request_body(model, &system_prompt(&distro(), &shell()), question);
 
     // One retry covers a dropped connection or a brief overload without
     // making a real outage feel like a hang.
-    let response = match send(&agent, &url, api_key, &body) {
-        Ok(response) => response,
-        Err((true, _)) => {
-            std::thread::sleep(Duration::from_millis(400));
-            send(&agent, &url, api_key, &body).map_err(|(_, failure)| failure)?
+    let mut retried = false;
+    let sent = Instant::now();
+    let response = loop {
+        let error = match send(&agent, &url, api_key, &body) {
+            Ok(response) => break response,
+            Err(error) => error,
+        };
+        if let SendError::Api { status, body: error_body } = &error {
+            if let Some(trimmed) = without_rejected_setting(&body, *status, error_body) {
+                body = trimmed;
+                continue;
+            }
         }
-        Err((false, failure)) => return Err(failure),
+        if retried || !error.is_retryable() {
+            return Err(error.into_failure());
+        }
+        retried = true;
+        std::thread::sleep(Duration::from_millis(400));
     };
+    if env_nonempty("MANNY_TIMING").is_some_and(|value| value != "0") {
+        eprintln!("manny: {}", timing_line(&response, sent.elapsed(), started.elapsed()));
+    }
     extract_command(&response)
 }
 
 fn run() -> Result<(), Failure> {
+    let started = Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
     let (question, model_flag) = match parse_args(&args)? {
         Invocation::Help => {
@@ -352,7 +423,7 @@ fn run() -> Result<(), Failure> {
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
     let base_url = env_nonempty("MANNY_BASE_URL").unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
 
-    let command = ask(&question, &model, &api_key, &base_url)?;
+    let command = ask(&question, &model, &api_key, &base_url, started)?;
     println!("{command}");
     Ok(())
 }
@@ -445,6 +516,33 @@ mod tests {
     fn fallbacks_only_go_to_models_that_accept_them() {
         assert_eq!(request_body("claude-opus-5-5", "s", "q")["fallbacks"], json!("default"));
         assert!(request_body("claude-haiku-5-5", "s", "q").get("fallbacks").is_none());
+    }
+
+    #[test]
+    fn a_rejected_optional_setting_is_dropped_once() {
+        let body = request_body("claude-opus-5-5", "s", "q");
+        let effort = r#"{"error":{"message":"This model does not support the effort parameter."}}"#;
+        let trimmed = without_rejected_setting(&body, 400, effort).unwrap();
+        assert!(trimmed.get("output_config").is_none() && trimmed.get("fallbacks").is_some());
+        assert!(without_rejected_setting(&trimmed, 400, effort).is_none());
+
+        let fallbacks = r#"{"error":{"message":"fallbacks: Extra inputs are not permitted"}}"#;
+        assert!(without_rejected_setting(&body, 400, fallbacks).unwrap().get("fallbacks").is_none());
+
+        assert!(without_rejected_setting(&body, 400, r#"{"error":{"message":"max_tokens too large"}}"#).is_none());
+        assert!(without_rejected_setting(&body, 429, effort).is_none());
+    }
+
+    #[test]
+    fn timing_line_reports_time_model_and_tokens() {
+        let response = json!({
+            "model": "claude-haiku-5-5",
+            "usage": {"input_tokens": 280, "output_tokens": 12, "output_tokens_details": {"thinking_tokens": 3}}
+        });
+        assert_eq!(
+            timing_line(&response, Duration::from_millis(512), Duration::from_millis(517)),
+            "timing api_ms=512 total_ms=517 model=claude-haiku-5-5 input_tokens=280 output_tokens=12 thinking_tokens=3"
+        );
     }
 
     #[test]
