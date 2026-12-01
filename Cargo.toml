@@ -1,0 +1,18 @@
+[package]
+name = "manny"
+version = "0.1.0"
+edition = "2021"
+description = "Ask in plain words, get the shell command."
+license = "MIT"
+repository = "https://github.com/sophware/manny"
+
+[dependencies]
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
