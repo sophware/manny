@@ -139,6 +139,8 @@ forms that only work on Linux. It also checks your shell and PATH:
   cannot do the job.
 - A `gnubin` directory ahead of `/usr/bin` on your PATH makes those tools GNU
   under their usual names, and commands are written to match.
+- Free memory means what the system can hand out, not the `Pages free` count
+  from `vm_stat`, which macOS keeps near zero on purpose.
 
 The API key and config file work the same as on Linux.
 
