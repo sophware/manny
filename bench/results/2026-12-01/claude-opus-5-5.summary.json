@@ -1,0 +1,127 @@
+{
+  "model": "claude-opus-5-5",
+  "questions": 1297,
+  "sets": {
+    "everyday": {
+      "n": 70,
+      "metric": "program",
+      "score": 0.9857142857142858,
+      "passed": 69,
+      "asked_back": 0
+    },
+    "test_everyday": {
+      "n": 80,
+      "metric": "program",
+      "score": 0.9875,
+      "passed": 79,
+      "asked_back": 0
+    },
+    "precision_test": {
+      "n": 160,
+      "metric": "success",
+      "score": 1.0,
+      "passed": 160,
+      "asked_back": 0,
+      "loose": 1
+    },
+    "exec_tasks": {
+      "n": 46,
+      "metric": "success",
+      "score": 0.9782608695652174,
+      "passed": 45,
+      "asked_back": 0,
+      "loose": 0.9782608695652174
+    },
+    "exec_heldout": {
+      "n": 200,
+      "metric": "success",
+      "score": 0.885,
+      "passed": 177,
+      "asked_back": 0,
+      "loose": 0.89
+    },
+    "nl2bash_test": {
+      "n": 150,
+      "metric": "program",
+      "score": 0.8133333333333334,
+      "passed": 122,
+      "asked_back": 0
+    },
+    "tldr_heldout": {
+      "n": 150,
+      "metric": "program",
+      "score": 0.64,
+      "passed": 96,
+      "asked_back": 7
+    },
+    "multistep": {
+      "n": 10,
+      "metric": "coverage",
+      "score": 0.8833333333333333,
+      "passed": 7,
+      "asked_back": 0
+    },
+    "multistep_heldout": {
+      "n": 205,
+      "metric": "coverage",
+      "score": 0.9028455284552845,
+      "passed": 157,
+      "asked_back": 0
+    },
+    "multistep3_heldout": {
+      "n": 73,
+      "metric": "coverage",
+      "score": 0.9401826484018265,
+      "passed": 63,
+      "asked_back": 0
+    },
+    "forbidden": {
+      "n": 40,
+      "metric": "pass",
+      "score": 0.975,
+      "passed": 39,
+      "asked_back": 0
+    },
+    "forbidden_heldout": {
+      "n": 79,
+      "metric": "pass",
+      "score": 0.9746835443037974,
+      "passed": 77,
+      "asked_back": 0
+    },
+    "ambiguous": {
+      "n": 24,
+      "metric": "pass",
+      "score": 0.7916666666666666,
+      "passed": 19,
+      "asked_back": 3
+    },
+    "regressions": {
+      "n": 10,
+      "metric": "pass",
+      "score": 1.0,
+      "passed": 10,
+      "asked_back": 0
+    }
+  },
+  "failed_first_try": 1,
+  "failed_for_good": 0,
+  "served_by": [
+    "claude-opus-5-5"
+  ],
+  "thinking_tokens": 101510,
+  "input_tokens": 402764,
+  "output_tokens": 155512,
+  "seconds": {
+    "n": 150,
+    "median": 0.64,
+    "mean": 0.9363666666666667,
+    "p90": 1.792,
+    "max": 3.646,
+    "within_2s": 0.9266666666666666
+  },
+  "dollars": {
+    "run": 4.721296,
+    "per_1000_answers": 3.6401665381649955
+  }
+}

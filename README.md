@@ -80,3 +80,6 @@ cargo test
 
 `MANNY_BASE_URL` points manny at a different API host, which is how the
 request path is tested against a local mock server.
+
+[bench/](bench/README.md) measures manny on lxask's published evaluation sets:
+how often the command is right, and how long it takes from Enter to command.
