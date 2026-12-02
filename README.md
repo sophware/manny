@@ -21,28 +21,103 @@ is trusted here too.
 
 ## Install
 
-manny is built with Rust, which needs a C compiler and linker:
+On a new machine, four steps. `manny --help` lists them too.
 
-| | |
-|---|---|
-| Debian, Ubuntu | `sudo apt install build-essential` |
-| macOS | `xcode-select --install` |
+1. A C compiler and linker, which Rust needs:
 
-If you don't have Rust yet, install it with [rustup](https://rustup.rs) and
-open a new terminal:
+   | | |
+   |---|---|
+   | Debian, Ubuntu | `sudo apt install build-essential` |
+   | macOS | `xcode-select --install` |
 
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+2. Rust, if you don't have it yet, with [rustup](https://rustup.rs). Open a
+   new terminal afterwards.
+
+   ```sh
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   ```
+
+3. manny itself:
+
+   ```sh
+   cargo install --locked --git https://github.com/sophware/manny
+   ```
+
+   Or from a clone, to keep the source around:
+
+   ```sh
+   git clone https://github.com/sophware/manny
+   cargo install --locked --path manny
+   ```
+
+4. Your startup files and API key:
+
+   ```sh
+   manny setup
+   ```
+
+   If the shell says `manny` is not found, cargo's folder is not on your
+   PATH yet. Start it as `~/.cargo/bin/manny setup` and it will take care
+   of that too.
+
+### manny setup
+
+`manny setup` checks what manny needs on this machine and gives you the
+command for the first thing that is missing. It only reads your files: nothing
+changes until you run the command it gives you. Run `manny setup` again
+afterwards, until it says everything is set up.
+
+```console
+$ manny setup
+manny setup, for bash:
+  ok     manny is on your PATH
+  to do  ~/.bashrc does not load manny yet
+  to do  ~/.bash_profile does not load ~/.bashrc, so login shells would miss it (ssh, and every new terminal window on macOS)
+  to do  no API key is saved
+Step 1 of 2. This adds the missing startup lines. Run it, then open a new terminal. Then run `manny setup` again.
+printf '%s\n' 'eval "$(manny --shell-init bash)"' >> ~/.bashrc && printf '%s\n' '[ -r ~/.bashrc ] && . ~/.bashrc' >> ~/.bash_profile
+Copy that line and run it. Nothing has changed yet.
 ```
 
-Then install manny:
+It checks:
 
-```sh
-cargo install --git https://github.com/sophware/manny
+- that `manny` is on your PATH, and adds the line that puts it there if not;
+- that your shell's startup file loads the [shell setup](#on-your-prompt):
+  `~/.bashrc`, `~/.zshrc` or `~/.config/fish/config.fish`;
+- in bash, that your login file loads `~/.bashrc`. ssh sessions and every new
+  terminal window on macOS read `~/.bash_profile` (or `~/.bash_login`, or
+  `~/.profile`) and not `~/.bashrc`;
+- that an [API key](#api-key) can be found. If not, the command it gives you
+  asks for the key without showing it and saves it in
+  `~/.config/manny/config`, readable only by you. The key never appears on
+  the screen or in your shell's history.
+
+Once the shell setup is loaded, you don't have to copy anything: like any
+command manny suggests, these land in your history, one Up away (bash), or on
+your prompt (zsh, fish).
+
+manny works out which shell you are in from the one that started it. To set
+up another, name it: `manny setup zsh`.
+
+## Update
+
+```console
+$ manny update
+git -C ~/src/manny pull --ff-only && cargo install --locked --path ~/src/manny
+Press Up to edit or run it.
 ```
 
-Or from a clone: `cargo build --release`, then copy `target/release/manny`
-somewhere on your PATH.
+`manny update` gives you the command that updates this copy of manny, and
+like `manny setup` it changes nothing itself. A copy installed from a clone
+pulls that clone and installs it again, as above. A copy installed with
+`cargo install --git` gets that same command again, which fetches and builds
+the latest. `manny --help` shows the command as well.
+
+Open a new terminal afterwards, so that it loads the new shell setup.
+
+`setup` and `update` are only commands when they are the whole request.
+`manny update all my packages` is a question like any other, and so is
+`manny -- update`.
 
 ## API key
 
@@ -52,6 +127,8 @@ The first one found is used:
 2. `ANTHROPIC_API_KEY`
 3. `api_key = ...` in `~/.config/manny/config`
 
+`manny setup` saves a key in that file for you. By hand:
+
 ```sh
 mkdir -p ~/.config/manny
 printf 'api_key = sk-ant-...\n' > ~/.config/manny/config
@@ -60,13 +137,19 @@ chmod 600 ~/.config/manny/config
 
 ## On your prompt
 
-Add one line to your shell's startup file and open a new terminal:
+[`manny setup`](#manny-setup) does this part for you. By hand, add one line
+to your shell's startup file and open a new terminal:
 
 | shell | file | line |
 |---|---|---|
 | bash | `~/.bashrc` | `eval "$(manny --shell-init bash)"` |
 | zsh | `~/.zshrc` | `eval "$(manny --shell-init zsh)"` |
 | fish | `~/.config/fish/config.fish` | `manny --shell-init fish \| source` |
+
+In bash, your login file has to load `~/.bashrc` as well, because ssh sessions
+and every new terminal window on macOS read only that file. If
+`~/.bash_profile` does not do it yet, add `[ -r ~/.bashrc ] && . ~/.bashrc`
+to it.
 
 After that, in bash the command manny suggests goes into your history, so Up
 brings it to the prompt:
@@ -122,6 +205,8 @@ Good to know:
 
 | | |
 |---|---|
+| `manny setup` | Check this machine and give the command for what is missing. See [manny setup](#manny-setup). |
+| `manny update` | Give the command that updates manny. See [Update](#update). |
 | `-m`, `--model <ID>` | Claude model to ask. Default `claude-opus-5-5`. |
 | `-n`, `--choices <N>` | Ask for up to N different commands, one per line, best first. 1 to 9. `-3` is short for `-n 3`. |
 | `--pick` | When there are several commands, show them as a numbered list on the terminal and print only the one chosen. The shell setup uses this. |
@@ -196,7 +281,8 @@ request path is tested against a local mock server.
 
 `tests/prompt.sh` checks the [shell setup](#on-your-prompt) in real bash, zsh
 and fish sessions: it drives each one inside tmux against a stand-in for the
-API, and needs tmux and python3.
+API, and needs tmux and python3. It also runs the commands `manny setup` gives,
+in a home folder made for the test.
 
 ```sh
 cargo build --release && tests/prompt.sh
