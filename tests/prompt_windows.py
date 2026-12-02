@@ -178,6 +178,10 @@ def check_cmd(session):
     last_line(session, "a pipe leaves the prompt empty", PROMPT)
     line(session, "and gets the plain command", "echo asked: piped")
 
+    fresh(session, "letters outside ASCII")
+    session.keys("manny accent caf\u00e9", ENTER)
+    last_line(session, "letters outside ASCII arrive whole", filled("echo asked: accent caf\u00e9"))
+
     fresh(session, "batch files")
     session.keys("echo @manny from a batch file> batch.cmd", ENTER)
     session.keys("batch.cmd", ENTER)
@@ -246,6 +250,15 @@ def check_powershell(session, label):
     last_line(session, "a new prompt after the assignment", PROMPT)
     line(session, "a variable gets the command", "got: Write-Host 'asked: kept'")
 
+    # PowerShell reads a program's output in the console's code page unless
+    # the setup says otherwise, which turns such letters into two wrong ones.
+    fresh(session, "letters outside ASCII")
+    session.keys("manny accent caf\u00e9", ENTER)
+    last_line(session, "a new prompt follows", PROMPT)
+    line(session, "letters outside ASCII arrive whole", "Write-Host 'asked: accent caf\u00e9'")
+    session.keys(UP)
+    last_line(session, "and reach the history whole", filled("Write-Host 'asked: accent caf\u00e9'"))
+
     fresh(session, "Ctrl+G")
     session.keys("count the files")
     session.keys(CTRL_G)
@@ -273,6 +286,8 @@ POWERSHELL_SETUP = [
 
 
 def main():
+    # The screen is printed when a check fails, whatever is on it.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     manny = os.environ.get("MANNY_BIN", os.path.join(HERE, "..", "target", "release", "manny.exe"))
     if not os.path.isfile(manny):
         sys.exit("no manny binary at %s. Run: cargo build --release" % manny)
