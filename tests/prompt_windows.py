@@ -42,10 +42,11 @@ class Session:
     """A shell in a pseudo console, and the screen it has drawn so far."""
 
     def __init__(self, command, env, cwd):
-        self.screen = pyte.Screen(100, 30)
+        # Wide enough for the update command to stay on one line.
+        self.screen = pyte.Screen(250, 30)
         self.stream = pyte.Stream(self.screen)
         self.lock = threading.Lock()
-        self.process = PtyProcess.spawn(command, env=env, cwd=cwd, dimensions=(30, 100))
+        self.process = PtyProcess.spawn(command, env=env, cwd=cwd, dimensions=(30, 250))
         # The console asks the terminal where the cursor is and what it can
         # do, and waits for the answers before it shows anything.
         self.screen.write_process_input = self.process.write
@@ -132,7 +133,7 @@ def filled(command):
     return PROMPT + " " + command
 
 
-def check_cmd(session):
+def check_cmd(session, update):
     """cmd types the command onto the prompt."""
     fresh(session, "one command")
     session.keys("manny show disk usage", ENTER)
@@ -182,6 +183,10 @@ def check_cmd(session):
     session.keys("manny accent caf\u00e9", ENTER)
     last_line(session, "letters outside ASCII arrive whole", filled("echo asked: accent caf\u00e9"))
 
+    fresh(session, "update")
+    session.keys("manny update", ENTER)
+    last_line(session, "the update command lands on the prompt", filled(update))
+
     fresh(session, "batch files")
     session.keys("echo @manny from a batch file> batch.cmd", ENTER)
     session.keys("batch.cmd", ENTER)
@@ -189,7 +194,7 @@ def check_cmd(session):
     line(session, "and gets the plain command", "echo asked: from a batch file")
 
 
-def check_powershell(session, label):
+def check_powershell(session, label, update):
     """PowerShell prints the command and adds it to history, one Up away."""
     fresh(session, "one command")
     session.keys("manny show disk usage", ENTER)
@@ -259,6 +264,13 @@ def check_powershell(session, label):
     session.keys(UP)
     last_line(session, "and reach the history whole", filled("Write-Host 'asked: accent caf\u00e9'"))
 
+    fresh(session, "update")
+    session.keys("manny update", ENTER)
+    last_line(session, "a new prompt follows", PROMPT)
+    line(session, "the update command is printed", update)
+    session.keys(UP)
+    last_line(session, "Up brings the update command to the prompt", filled(update))
+
     fresh(session, "Ctrl+G")
     session.keys("count the files")
     session.keys(CTRL_G)
@@ -324,11 +336,20 @@ def main():
                 continue
             tested += 1
             print(name)
+            # What `manny update` gives depends on where this binary was built
+            # and on the shell that will run it.
+            update = subprocess.run(
+                [os.path.join(work, "bin", "manny.exe"), "update"],
+                env=dict(env, MANNY_SHELL=name),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
             session = start(command, POWERSHELL_SETUP if label else CMD_SETUP, env, os.path.join(work, "cwd"))
             if label:
-                check_powershell(session, label)
+                check_powershell(session, label, update)
             else:
-                check_cmd(session)
+                check_cmd(session, update)
             session.close()
     finally:
         mock.kill()

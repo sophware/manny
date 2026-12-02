@@ -5,7 +5,10 @@
 //! and tested on every system.
 
 use std::env;
+use std::path::Path;
 use std::sync::OnceLock;
+
+use crate::setup::INSTALL;
 
 /// Programs that are shells, by file name without `.exe`.
 const SHELLS: [&str; 10] = ["cmd", "powershell", "pwsh", "bash", "sh", "zsh", "fish", "nu", "elvish", "xonsh"];
@@ -121,6 +124,46 @@ can be called from it too, and drives are `/c/`, `/d/` and so on."
 double quotes.",
     );
     notes
+}
+
+/// A word cmd or PowerShell reads back as exactly `text`. cmd is given
+/// double quotes and PowerShell single ones, inside which nothing is special.
+fn quote(shell: &str, text: &str) -> String {
+    let plain = !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || r"_-./:\+=,".contains(c));
+    if plain {
+        text.to_string()
+    } else if shell == "cmd" {
+        format!("\"{text}\"")
+    } else {
+        format!("'{}'", text.replace('\'', "''"))
+    }
+}
+
+/// The command that brings this copy of manny up to date, for cmd or
+/// PowerShell. None for any other shell, which gets the Unix form.
+pub fn update_command(shell: &str) -> Option<String> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    update_command_for(shell, source, source.join(".git").exists())
+}
+
+fn update_command_for(shell: &str, source: &Path, is_clone: bool) -> Option<String> {
+    if !matches!(shell, "cmd" | "powershell" | "pwsh") {
+        return None;
+    }
+    let folder = source.to_string_lossy();
+    // `cargo install --git` builds in a checkout that cargo keeps for itself,
+    // which is not a place to pull into.
+    let cargos_own = folder.replace('\\', "/").contains("/git/checkouts/");
+    if !is_clone || cargos_own {
+        return Some(INSTALL.to_string());
+    }
+    let folder = quote(shell, &folder);
+    Some(if shell == "cmd" {
+        format!("git -C {folder} pull --ff-only && cargo install --locked --path {folder}")
+    } else {
+        // `&&` came with PowerShell 7. This runs in 5.1 as well.
+        format!("git -C {folder} pull --ff-only; if ($?) {{ cargo install --locked --path {folder} }}")
+    })
 }
 
 #[cfg(windows)]
@@ -262,6 +305,31 @@ mod tests {
         assert_eq!(shell_label("cmd"), "cmd.exe, the Windows Command Prompt");
         assert_eq!(shell_label("powershell"), "Windows PowerShell 5.1");
         assert_eq!(shell_label("nu"), "nu");
+    }
+
+    #[test]
+    fn the_update_command_suits_the_shell() {
+        let clone = Path::new(r"C:\Users\sam\src\manny");
+        assert_eq!(
+            update_command_for("cmd", clone, true).unwrap(),
+            r"git -C C:\Users\sam\src\manny pull --ff-only && cargo install --locked --path C:\Users\sam\src\manny"
+        );
+        assert_eq!(
+            update_command_for("powershell", clone, true).unwrap(),
+            r"git -C C:\Users\sam\src\manny pull --ff-only; if ($?) { cargo install --locked --path C:\Users\sam\src\manny }"
+        );
+        assert_eq!(update_command_for("pwsh", clone, true), update_command_for("powershell", clone, true));
+        // A folder with a space in its name is quoted the shell's own way.
+        let spaced = Path::new(r"C:\Users\Sam Smith\manny");
+        assert!(update_command_for("cmd", spaced, true).unwrap().starts_with("git -C \"C:\\Users\\Sam Smith\\manny\" pull"));
+        assert!(update_command_for("pwsh", spaced, true).unwrap().starts_with(r"git -C 'C:\Users\Sam Smith\manny' pull"));
+        assert_eq!(quote("powershell", "it's"), "'it''s'");
+        // Built by `cargo install --git`, or from a clone that is gone.
+        let cargos = Path::new(r"C:\Users\sam\.cargo\git\checkouts\manny-1a2b3c\4d5e6f7");
+        assert_eq!(update_command_for("cmd", cargos, true).unwrap(), INSTALL);
+        assert_eq!(update_command_for("pwsh", clone, false).unwrap(), INSTALL);
+        // Git Bash gets the Unix form.
+        assert_eq!(update_command_for("bash", clone, true), None);
     }
 
     #[cfg(windows)]
