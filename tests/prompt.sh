@@ -368,6 +368,24 @@ read -rsp 'Anthropic API key: ' key && echo && printf 'api_key = %s\\n' \"\$key\
     keys "manny setup" Enter
     last_line "a new prompt after setup again" "${prompt% }"
     line "which finds the saved key" "  ok     API key found in ~/.config/manny/config"
+
+    # A ~/.bash_profile made for one PATH line hides the ~/.profile that
+    # loads ~/.bashrc. Setup has it load ~/.profile, not ~/.bashrc alone.
+    local load_profile='[ -r ~/.profile ] && . ~/.profile'
+    printf '%s\n' 'export PATH="$HOME/.cargo/bin:$PATH"' > "$work/home/.bash_profile"
+    printf '%s\n' "$load_rc" > "$work/home/.profile"
+    fresh "a hidden ~/.profile"
+    keys "manny setup" Enter
+    last_line "a new prompt follows" "${prompt% }"
+    line "setup sees that ~/.profile is not read" "  to do  ~/.bash_profile is read instead of ~/.profile, which is what loads ~/.bashrc, so login shells miss both (ssh, and every new terminal window on macOS)"
+    line "and prints the command that loads it" "printf '%s\\n' '$load_profile' >> ~/.bash_profile"
+    keys Up Enter
+    last_line "Up and Enter leave a new prompt" "${prompt% }"
+    check "the line is in ~/.bash_profile" has_line "$work/home/.bash_profile" "$load_profile"
+    keys "manny setup" Enter
+    last_line "a new prompt after setup again" "${prompt% }"
+    line "which follows the chain to ~/.bashrc" "  ok     ~/.bash_profile loads ~/.profile, which loads ~/.bashrc"
+    line "and says everything is set up" "Everything is set up."
 }
 
 # What `manny update` gives depends on where this binary was built.

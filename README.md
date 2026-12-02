@@ -87,7 +87,12 @@ It checks:
   `~/.bashrc`, `~/.zshrc` or `~/.config/fish/config.fish`;
 - in bash, that your login file loads `~/.bashrc`. ssh sessions and every new
   terminal window on macOS read `~/.bash_profile` (or `~/.bash_login`, or
-  `~/.profile`) and not `~/.bashrc`;
+  `~/.profile`) and not `~/.bashrc`. bash reads only the first of those three
+  that exists, so a `~/.bash_profile` hides a `~/.profile` unless it loads it.
+  Setup follows that chain. When the hidden file is the one that loads
+  `~/.bashrc`, it gives you the line that loads the hidden file, because what
+  `~/.bashrc` relies on, such as Homebrew on your PATH, may be set up there.
+  A file that is skipped is pointed out with a `note` line either way;
 - that an [API key](#api-key) can be found. If not, the command it gives you
   asks for the key without showing it and saves it in
   `~/.config/manny/config`, readable only by you. The key never appears on

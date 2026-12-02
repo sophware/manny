@@ -137,9 +137,10 @@ pub struct Machine {
     /// The folder `rc_file` belongs in is there. fish keeps its startup file
     /// in a folder of its own, which a new machine may not have yet.
     pub rc_dir_exists: bool,
-    /// bash only: the file a login shell reads instead of `rc_file`.
-    pub login_file: Option<PathBuf>,
-    pub login_text: Option<String>,
+    /// bash only: the files a login shell looks for instead of `rc_file`, in
+    /// the order it looks, each with its text when it exists. It reads the
+    /// first one that exists and stops.
+    pub login_files: Vec<(PathBuf, Option<String>)>,
     /// A `manny` is on PATH, which the startup line relies on.
     pub on_path: bool,
     /// The folder this manny runs from.
@@ -164,18 +165,21 @@ pub fn look(
         Shell::Zsh => set("ZDOTDIR").unwrap_or_else(|| home.clone()).join(".zshrc"),
         Shell::Fish => set("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")).join("fish/config.fish"),
     };
-    // A login bash reads the first of these that exists, and only that one.
-    let login_file = (shell == Shell::Bash).then(|| {
-        let candidates = [".bash_profile", ".bash_login", ".profile"].map(|name| home.join(name));
-        candidates.iter().find(|file| file.is_file()).unwrap_or(&candidates[0]).clone()
-    });
+    let login_names: &[&str] = if shell == Shell::Bash { &[".bash_profile", ".bash_login", ".profile"] } else { &[] };
+    let login_files = login_names
+        .iter()
+        .map(|name| home.join(name))
+        .map(|file| {
+            let text = fs::read_to_string(&file).ok();
+            (file, text)
+        })
+        .collect();
     Some(Machine {
         shell,
         rc_text: fs::read_to_string(&rc_file).ok(),
         rc_dir_exists: rc_file.parent().is_some_and(Path::is_dir),
         rc_file,
-        login_text: login_file.as_ref().and_then(|file| fs::read_to_string(file).ok()),
-        login_file,
+        login_files,
         on_path: env::split_paths(&env::var_os("PATH").unwrap_or_default())
             .any(|dir| dir.join("manny").is_file() || dir.join("manny.exe").is_file()),
         bin_dir: env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)),
@@ -193,10 +197,19 @@ pub struct Step {
     pub command: String,
 }
 
+/// How one thing that was checked stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Ok,
+    ToDo,
+    /// Not in manny's way, but worth knowing about.
+    Note,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Plan {
-    /// One line per thing checked: whether it is in place, and what was found.
-    pub checks: Vec<(bool, String)>,
+    /// One line per thing checked: how it stands, and what was found.
+    pub checks: Vec<(Mark, String)>,
     /// The commands that put the rest in place, in the order to run them.
     pub steps: Vec<Step>,
 }
@@ -262,65 +275,128 @@ printf 'api_key = %s\\n' $key >> {file}; end"
     }
 }
 
+/// Whether a login bash ends up reading `~/.bashrc`, and the line to add if
+/// it does not.
+///
+/// bash reads the first of `files` that exists and no other, so a
+/// `~/.bash_profile` hides a `~/.profile` unless it loads it. When the hidden
+/// file is the one that loads `~/.bashrc`, the line to add is the one that
+/// loads the hidden file: what `~/.bashrc` relies on (PATH, usually) may be
+/// set up there, and loading `~/.bashrc` alone would run it without that.
+fn login_checks(
+    files: &[(PathBuf, Option<String>)],
+    rc: &str,
+    home: &Path,
+    checks: &mut Vec<(Mark, String)>,
+    appends: &mut Vec<String>,
+) {
+    const MISSED: &str = "(ssh, and every new terminal window on macOS)";
+    let shown = |index: usize| shell_path(&files[index].0, home);
+    let text = |index: usize| files[index].1.as_deref();
+    let mut add_bashrc = |index: usize| {
+        // ~/.profile is also read by shells that are not bash.
+        let line = if files[index].0.ends_with(".profile") {
+            r#"[ -n "$BASH_VERSION" ] && [ -r ~/.bashrc ] && . ~/.bashrc"#
+        } else {
+            "[ -r ~/.bashrc ] && . ~/.bashrc"
+        };
+        appends.push(append(&[line.to_string()], &files[index].0, text(index), false, home));
+    };
+    let Some(first) = (0..files.len()).find(|&index| text(index).is_some()) else {
+        checks.push((Mark::ToDo, format!("{} does not load {rc}, so login shells would miss it {MISSED}", shown(0))));
+        add_bashrc(0);
+        return;
+    };
+    // What is read: the first file, and the later ones that one already
+    // being read loads.
+    let mut read = vec![first];
+    for (later, (file, later_text)) in files.iter().enumerate().skip(first + 1) {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        if later_text.is_some() && read.iter().any(|&reader| mentions(text(reader), &format!("/{name}"))) {
+            read.push(later);
+        }
+    }
+    let hidden = (first + 1..files.len()).find(|&index| text(index).is_some() && !read.contains(&index));
+    let skipped = hidden
+        .map(|hidden| format!("{} is skipped: a login bash reads {} and stops there", shown(hidden), shown(first)));
+
+    if let Some(by) = read.iter().copied().find(|&index| mentions(text(index), "bashrc")) {
+        checks.push((
+            Mark::Ok,
+            if by == first {
+                format!("{} loads {rc}", shown(first))
+            } else {
+                format!("{} loads {}, which loads {rc}", shown(first), shown(by))
+            },
+        ));
+        checks.extend(skipped.map(|note| (Mark::Note, note)));
+        return;
+    }
+    match hidden.filter(|&hidden| mentions(text(hidden), "bashrc")) {
+        Some(hidden) => {
+            checks.push((
+                Mark::ToDo,
+                format!(
+                    "{} is read instead of {}, which is what loads {rc}, so login shells miss both {MISSED}",
+                    shown(first),
+                    shown(hidden)
+                ),
+            ));
+            let line = format!("[ -r {0} ] && . {0}", shown(hidden));
+            appends.push(append(&[line], &files[first].0, text(first), false, home));
+        }
+        None => {
+            checks
+                .push((Mark::ToDo, format!("{} does not load {rc}, so login shells would miss it {MISSED}", shown(first))));
+            checks.extend(skipped.map(|note| (Mark::Note, note)));
+            add_bashrc(first);
+        }
+    }
+}
+
 /// Works out what is in place on `machine` and what still has to be added.
 pub fn plan(machine: &Machine) -> Plan {
     let home = machine.home.as_path();
     let shell = machine.shell;
     let rc = shell_path(&machine.rc_file, home);
     let rc_text = machine.rc_text.as_deref();
-    let mut checks: Vec<(bool, String)> = Vec::new();
+    let mut checks: Vec<(Mark, String)> = Vec::new();
     let mut appends: Vec<String> = Vec::new();
 
     let loads = mentions(rc_text, "manny --shell-init");
     let mut rc_lines: Vec<String> = Vec::new();
     if machine.on_path {
-        checks.push((true, "manny is on your PATH".to_string()));
+        checks.push((Mark::Ok, "manny is on your PATH".to_string()));
     } else {
         let line = machine.bin_dir.as_deref().and_then(|dir| path_line(shell, dir, home));
         match line {
             Some(line) if mentions(rc_text, &line) => {
-                checks.push((true, format!("{rc} puts manny on your PATH, from the next terminal you open")));
+                checks.push((Mark::Ok, format!("{rc} puts manny on your PATH, from the next terminal you open")));
             }
             // Added with the line that loads manny, so that it comes first.
             Some(line) if !loads => {
-                checks.push((false, "manny is not on your PATH".to_string()));
+                checks.push((Mark::ToDo, "manny is not on your PATH".to_string()));
                 rc_lines.push(line);
             }
             Some(line) => checks.push((
-                false,
+                Mark::ToDo,
                 format!("manny is not on your PATH. Put this in {rc}, above the line that loads manny: {line}"),
             )),
-            None => checks.push((false, "manny is not on your PATH".to_string())),
+            None => checks.push((Mark::ToDo, "manny is not on your PATH".to_string())),
         }
     }
     if loads {
-        checks.push((true, format!("{rc} loads manny")));
+        checks.push((Mark::Ok, format!("{rc} loads manny")));
     } else {
-        checks.push((false, format!("{rc} does not load manny yet")));
+        checks.push((Mark::ToDo, format!("{rc} does not load manny yet")));
         rc_lines.push(shell.init_line().to_string());
     }
     if !rc_lines.is_empty() {
         appends.push(append(&rc_lines, &machine.rc_file, rc_text, !machine.rc_dir_exists, home));
     }
 
-    if let Some(login) = &machine.login_file {
-        let name = shell_path(login, home);
-        let login_text = machine.login_text.as_deref();
-        if mentions(login_text, "bashrc") {
-            checks.push((true, format!("{name} loads {rc}")));
-        } else {
-            checks.push((
-                false,
-                format!("{name} does not load {rc}, so login shells would miss it (ssh, and every new terminal window on macOS)"),
-            ));
-            // ~/.profile is also read by shells that are not bash.
-            let line = if login.ends_with(".profile") {
-                r#"[ -n "$BASH_VERSION" ] && [ -r ~/.bashrc ] && . ~/.bashrc"#
-            } else {
-                "[ -r ~/.bashrc ] && . ~/.bashrc"
-            };
-            appends.push(append(&[line.to_string()], login, login_text, false, home));
-        }
+    if !machine.login_files.is_empty() {
+        login_checks(&machine.login_files, &rc, home, &mut checks, &mut appends);
     }
 
     let mut steps: Vec<Step> = Vec::new();
@@ -333,11 +409,11 @@ pub fn plan(machine: &Machine) -> Plan {
 
     let config = shell_path(&machine.config_file, home);
     if let Some(variable) = machine.key_in_env {
-        checks.push((true, format!("API key found in the environment variable {variable}")));
+        checks.push((Mark::Ok, format!("API key found in the environment variable {variable}")));
     } else if machine.key_in_config {
-        checks.push((true, format!("API key found in {config}")));
+        checks.push((Mark::Ok, format!("API key found in {config}")));
     } else {
-        checks.push((false, "no API key is saved".to_string()));
+        checks.push((Mark::ToDo, "no API key is saved".to_string()));
         steps.push(Step {
             about: format!("This asks for your Anthropic API key without showing it, and saves it in {config}."),
             command: key_command(shell, &machine.config_file, home),
@@ -353,18 +429,26 @@ mod tests {
     /// A machine where everything is in place, to take things away from.
     fn machine(shell: Shell) -> Machine {
         let home = PathBuf::from("/home/sam");
-        let (rc_file, login_file) = match shell {
-            Shell::Bash => (home.join(".bashrc"), Some(home.join(".bash_profile"))),
-            Shell::Zsh => (home.join(".zshrc"), None),
-            Shell::Fish => (home.join(".config/fish/config.fish"), None),
+        let rc_file = match shell {
+            Shell::Bash => home.join(".bashrc"),
+            Shell::Zsh => home.join(".zshrc"),
+            Shell::Fish => home.join(".config/fish/config.fish"),
+        };
+        let login_files = if shell == Shell::Bash {
+            vec![
+                (home.join(".bash_profile"), Some("[ -r ~/.bashrc ] && . ~/.bashrc\n".to_string())),
+                (home.join(".bash_login"), None),
+                (home.join(".profile"), None),
+            ]
+        } else {
+            Vec::new()
         };
         Machine {
             shell,
             rc_file,
             rc_text: Some(format!("# mine\n{}\n", shell.init_line())),
             rc_dir_exists: true,
-            login_text: login_file.as_ref().map(|_| "[ -r ~/.bashrc ] && . ~/.bashrc\n".to_string()),
-            login_file,
+            login_files,
             on_path: true,
             bin_dir: Some(home.join(".cargo/bin")),
             key_in_env: None,
@@ -372,6 +456,18 @@ mod tests {
             config_file: home.join(".config/manny/config"),
             home,
         }
+    }
+
+    /// Sets the text of the three login files, in the order bash looks for
+    /// them. None is a file that does not exist.
+    fn login(machine: &mut Machine, texts: [Option<&str>; 3]) {
+        for (file, text) in machine.login_files.iter_mut().zip(texts) {
+            file.1 = text.map(str::to_string);
+        }
+    }
+
+    fn marks(machine: &Machine) -> Vec<(Mark, String)> {
+        plan(machine).checks
     }
 
     fn commands(machine: &Machine) -> Vec<String> {
@@ -441,7 +537,7 @@ mod tests {
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
             let plan = plan(&machine(shell));
             assert!(plan.steps.is_empty(), "{plan:?}");
-            assert!(plan.checks.iter().all(|(done, _)| *done), "{plan:?}");
+            assert!(plan.checks.iter().all(|(mark, _)| *mark == Mark::Ok), "{plan:?}");
         }
         let checks = plan(&machine(Shell::Bash)).checks;
         let found: Vec<&str> = checks.iter().map(|(_, what)| what.as_str()).collect();
@@ -460,10 +556,10 @@ mod tests {
     fn a_new_machine_gets_the_startup_lines_then_the_key() {
         let mut new = machine(Shell::Bash);
         new.rc_text = None;
-        new.login_text = None;
+        login(&mut new, [None, None, None]);
         new.key_in_config = false;
         let plan = plan(&new);
-        assert_eq!(plan.checks.iter().filter(|(done, _)| !done).count(), 3);
+        assert_eq!(plan.checks.iter().filter(|(mark, _)| *mark == Mark::ToDo).count(), 3);
         assert_eq!(plan.steps.len(), 2);
         assert_eq!(
             plan.steps[0].command,
@@ -513,19 +609,81 @@ read -s -l -P 'Anthropic API key: ' key && printf 'api_key = %s\\n' $key >> ~/.c
     #[test]
     fn a_login_file_that_skips_bashrc_gets_the_line() {
         let mut mac = machine(Shell::Bash);
-        mac.login_text = Some("export PATH=\"$HOME/.cargo/bin:$PATH\"\n# later: source ~/.bashrc".to_string());
+        login(&mut mac, [Some("export PATH=\"$HOME/.cargo/bin:$PATH\"\n# later: source ~/.bashrc"), None, None]);
         // The file does not end with a newline, so one goes in first.
         assert_eq!(commands(&mac), [r#"printf '%s\n' '' '[ -r ~/.bashrc ] && . ~/.bashrc' >> ~/.bash_profile"#]);
 
         // ~/.profile is shared with other shells, which must not read ~/.bashrc.
-        mac.login_file = Some(PathBuf::from("/home/sam/.profile"));
-        mac.login_text = Some(". \"$HOME/.cargo/env\"\n".to_string());
+        login(&mut mac, [None, None, Some(". \"$HOME/.cargo/env\"\n")]);
         assert_eq!(
             commands(&mac),
             [r#"printf '%s\n' '[ -n "$BASH_VERSION" ] && [ -r ~/.bashrc ] && . ~/.bashrc' >> ~/.profile"#]
         );
-        mac.login_text = Some("if [ -f \"$HOME/.bashrc\" ]; then . \"$HOME/.bashrc\"; fi\n".to_string());
+        login(&mut mac, [None, None, Some("if [ -f \"$HOME/.bashrc\" ]; then . \"$HOME/.bashrc\"; fi\n")]);
         assert!(commands(&mac).is_empty());
+        assert_eq!(marks(&mac)[2], (Mark::Ok, "~/.profile loads ~/.bashrc".to_string()));
+    }
+
+    /// What a Mac had after a ~/.bash_profile was made for one PATH line:
+    /// Homebrew's PATH and the line that loads ~/.bashrc were in ~/.profile,
+    /// which bash no longer read.
+    const PROFILE: &str = "eval \"$(/opt/homebrew/bin/brew shellenv)\"\n[ -r ~/.bashrc ] && . ~/.bashrc\n";
+    const CARGO_PATH: &str = "export PATH=\"$HOME/.cargo/bin:$PATH\"\n";
+
+    #[test]
+    fn a_hidden_profile_that_loads_bashrc_is_loaded_rather_than_bashrc_alone() {
+        let mut mac = machine(Shell::Bash);
+        login(&mut mac, [Some(CARGO_PATH), None, Some(PROFILE)]);
+        // Loading ~/.bashrc alone would run it without Homebrew on PATH.
+        assert_eq!(commands(&mac), [r#"printf '%s\n' '[ -r ~/.profile ] && . ~/.profile' >> ~/.bash_profile"#]);
+        assert_eq!(
+            marks(&mac)[2],
+            (
+                Mark::ToDo,
+                "~/.bash_profile is read instead of ~/.profile, which is what loads ~/.bashrc, so login shells \
+miss both (ssh, and every new terminal window on macOS)"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_login_file_may_load_bashrc_through_another() {
+        let mut mac = machine(Shell::Bash);
+        login(&mut mac, [Some("[ -r ~/.profile ] && . ~/.profile\n"), None, Some(PROFILE)]);
+        let plan = plan(&mac);
+        assert!(plan.steps.is_empty(), "{plan:?}");
+        assert_eq!(plan.checks[2], (Mark::Ok, "~/.bash_profile loads ~/.profile, which loads ~/.bashrc".to_string()));
+        assert!(plan.checks.iter().all(|(mark, _)| *mark == Mark::Ok), "{plan:?}");
+
+        // A line that is only a comment loads nothing.
+        login(&mut mac, [Some("# . ~/.profile\n"), None, Some(PROFILE)]);
+        assert_eq!(commands(&mac).len(), 1);
+    }
+
+    #[test]
+    fn a_hidden_file_is_pointed_out_but_left_alone() {
+        // ~/.bashrc is loaded, so nothing is missing for manny. The skipped
+        // file is still worth a line: what ~/.bashrc relies on may be in it.
+        let mut mac = machine(Shell::Bash);
+        login(&mut mac, [Some("[ -r ~/.bashrc ] && . ~/.bashrc\n"), None, Some(PROFILE)]);
+        let plan = plan(&mac);
+        assert!(plan.steps.is_empty(), "{plan:?}");
+        assert_eq!(
+            plan.checks[2..4],
+            [
+                (Mark::Ok, "~/.bash_profile loads ~/.bashrc".to_string()),
+                (Mark::Note, "~/.profile is skipped: a login bash reads ~/.bash_profile and stops there".to_string()),
+            ]
+        );
+
+        // Neither file loads ~/.bashrc: the line goes in the one that is read.
+        login(&mut mac, [Some(CARGO_PATH), Some("export EDITOR=vi\n"), None]);
+        assert_eq!(commands(&mac), [r#"printf '%s\n' '[ -r ~/.bashrc ] && . ~/.bashrc' >> ~/.bash_profile"#]);
+        assert_eq!(
+            marks(&mac)[3],
+            (Mark::Note, "~/.bash_login is skipped: a login bash reads ~/.bash_profile and stops there".to_string())
+        );
     }
 
     #[test]
@@ -542,13 +700,16 @@ read -s -l -P 'Anthropic API key: ' key && printf 'api_key = %s\\n' $key >> ~/.c
         new.rc_text = Some("export PATH=\"$HOME/.cargo/bin:$PATH\"\neval \"$(manny --shell-init bash)\"\n".to_string());
         let after = plan(&new);
         assert!(after.steps.is_empty());
-        assert_eq!(after.checks[0], (true, "~/.bashrc puts manny on your PATH, from the next terminal you open".to_string()));
+        assert_eq!(
+            after.checks[0],
+            (Mark::Ok, "~/.bashrc puts manny on your PATH, from the next terminal you open".to_string())
+        );
 
         // With manny's line already there, a line added at the end would come too late.
         new.rc_text = Some("eval \"$(manny --shell-init bash)\"\n".to_string());
         let late = plan(&new);
         assert!(late.steps.is_empty());
-        assert!(!late.checks[0].0 && late.checks[0].1.ends_with(r#"above the line that loads manny: export PATH="$HOME/.cargo/bin:$PATH""#));
+        assert!(late.checks[0].0 == Mark::ToDo && late.checks[0].1.ends_with(r#"above the line that loads manny: export PATH="$HOME/.cargo/bin:$PATH""#));
     }
 
     #[test]

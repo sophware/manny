@@ -819,15 +819,22 @@ fn run_setup(named: Option<setup::Shell>, from_shell_setup: bool, fill: bool) ->
     let plan = setup::plan(&machine);
 
     eprintln!("manny setup, for {}:", shell.name());
-    for (done, what) in &plan.checks {
-        eprintln!("  {}  {what}", if *done { "ok   " } else { "to do" });
+    for (mark, what) in &plan.checks {
+        let mark = match mark {
+            setup::Mark::Ok => "ok   ",
+            setup::Mark::ToDo => "to do",
+            setup::Mark::Note => "note ",
+        };
+        eprintln!("  {mark}  {what}");
     }
     // Run straight from a terminal, not through the shell setup, which has
     // its own way of handing the command over.
     let bare = !from_shell_setup && io::stdout().is_terminal();
     let Some(step) = plan.steps.first() else {
-        if plan.checks.iter().all(|(done, _)| *done) {
+        if plan.checks.iter().all(|(mark, _)| *mark == setup::Mark::Ok) {
             eprintln!("Everything is set up.");
+        } else if plan.checks.iter().all(|(mark, _)| *mark != setup::Mark::ToDo) {
+            eprintln!("Everything manny needs is set up. The note above may still matter to you.");
         } else {
             // A line that has to go above another cannot be added by a command.
             eprintln!("What is left is for you to do by hand.");
