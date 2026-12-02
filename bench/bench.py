@@ -95,6 +95,8 @@ PRICES = {
     "claude-sonnet-5-5": (2.00, 10.00),
     "claude-opus-5-5": (4.00, 20.00),
 }
+# _WRAPPERS, part_handled and score_text below are ported from lxask's scripts/eval.py
+# (MIT License, Copyright (c) 2026 Aaron Thomas). See NOTICE.
 _WRAPPERS = {"sudo", "doas", "time", "nohup", "env", "command", "exec"}
 
 
@@ -292,6 +294,7 @@ def score_exec(job: tuple[dict, str]) -> dict:
 
 
 def part_handled(part: dict, command: str, programs: set[str]) -> bool:
+    """Whether the command does one part of a request, as far as its spec can say. From lxask's eval.py."""
     if not set(part["cmds"]) & programs:
         return False
     if "pattern" in part and not re.search(part["pattern"], command):
@@ -300,7 +303,7 @@ def part_handled(part: dict, command: str, programs: set[str]) -> bool:
 
 
 def score_text(name: str, case: dict, command: str) -> dict:
-    """The rules of lxask's scripts/eval.py, for an answer that is one command line."""
+    """The pass rules of lxask's scripts/eval.py `score`, ported for an answer that is one command line."""
     asked = asked_back(command)
     answered = bool(command.strip()) and not asked
     used = set(programs_of(command)) if answered else set()

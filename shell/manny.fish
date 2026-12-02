@@ -8,6 +8,9 @@
 #
 # Either way the command is only typed in for you. Nothing runs until you
 # press Enter.
+#
+# The Ctrl+G binding is adapted from lxask's (https://github.com/arxhr007/lxask,
+# MIT License, Copyright (c) 2026 Aaron Thomas). See NOTICE in the manny repository.
 
 function manny --description 'Ask manny and leave the command on the prompt'
     # Pipes, scripts and (manny ...) get the plain command, as they always did.
