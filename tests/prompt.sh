@@ -104,7 +104,7 @@ check() {
     fi
 }
 has_line() { grep -qxF -- "$2" "$1" 2>/dev/null; }
-absent() { [[ ! -e $1 ]]; }
+lacks_line() { ! has_line "$@"; }
 only_mine() { [[ $(ls -l "$1" | cut -c1-10) == -rw------- ]]; }
 
 fresh() {
@@ -221,7 +221,8 @@ read -s -l -P 'Anthropic API key: ' key && printf 'api_key = %s\\n' \$key >> ~/.
     last_line "setup puts the command for the startup line on the prompt" "$(filled "$add_line")"
     line "after saying what it found" "  to do  ~/$rc does not load manny yet"
     line "the key in the environment counts" "  ok     API key found in the environment variable MANNY_API_KEY"
-    check "nothing has changed yet" absent "$work/home/$rc"
+    # The file itself may be there already: fish 4 makes one when it first starts.
+    check "nothing has changed yet" lacks_line "$work/home/$rc" "$init"
     keys Enter
     last_line "Enter leaves a new prompt" "${prompt% }"
     check "Enter adds the line to the startup file" has_line "$work/home/$rc" "$init"
@@ -341,7 +342,7 @@ read -rsp 'Anthropic API key: ' key && echo && printf 'api_key = %s\\n' \"\$key\
     line "setup says what it found" "  to do  ~/.bashrc does not load manny yet"
     line "the key in the environment counts" "  ok     API key found in the environment variable MANNY_API_KEY"
     line "the command for the startup lines is printed" "$add_lines"
-    check "nothing has changed yet" absent "$work/home/.bashrc"
+    check "nothing has changed yet" lacks_line "$work/home/.bashrc" "$init"
     keys Up
     last_line "Up brings it to the prompt" "$(filled "$add_lines")"
     keys Enter
