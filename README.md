@@ -14,8 +14,8 @@ stderr, so `$(manny ...)` works in scripts.
 With one line in your shell's startup file, the command is [one keypress
 away](#on-your-prompt) instead, ready to edit or run.
 
-It runs on Linux and macOS, and needs a network connection and an Anthropic
-API key. HTTPS certificates are checked against your system's certificate
+It runs on Linux, macOS and [Windows](#windows), and needs a network connection
+and an Anthropic API key. HTTPS certificates are checked against your system's certificate
 store, so a certificate authority your machine trusts (a company proxy's, say)
 is trusted here too.
 
@@ -29,6 +29,7 @@ On a new machine, four steps. `manny --help` lists them too.
    |---|---|
    | Debian, Ubuntu | `sudo apt install build-essential` |
    | macOS | `xcode-select --install` |
+   | Windows | Microsoft's C++ build tools, which the Rust installer offers to set up. See [Windows](#windows). |
 
 2. Rust, if you don't have it yet, with [rustup](https://rustup.rs). Open a
    new terminal afterwards.
@@ -145,6 +146,10 @@ to your shell's startup file and open a new terminal:
 | bash | `~/.bashrc` | `eval "$(manny --shell-init bash)"` |
 | zsh | `~/.zshrc` | `eval "$(manny --shell-init zsh)"` |
 | fish | `~/.config/fish/config.fish` | `manny --shell-init fish \| source` |
+| PowerShell | `$PROFILE` | `manny --shell-init powershell \| Out-String \| Invoke-Expression` |
+
+PowerShell works like bash below, and cmd has a setup of its own. Both are
+under [Windows](#windows).
 
 In bash, your login file has to load `~/.bashrc` as well, because ssh sessions
 and every new terminal window on macOS read only that file. If
@@ -210,7 +215,8 @@ Good to know:
 | `-m`, `--model <ID>` | Claude model to ask. Default `claude-opus-5-5`. |
 | `-n`, `--choices <N>` | Ask for up to N different commands, one per line, best first. 1 to 9. `-3` is short for `-n 3`. |
 | `--pick` | When there are several commands, show them as a numbered list on the terminal and print only the one chosen. The shell setup uses this. |
-| `--shell-init <SHELL>` | Print the setup script for `bash`, `zsh` or `fish`. |
+| `--fill` | Like `--pick`, but type the command onto the prompt instead of printing it. Windows only. The cmd setup uses this. |
+| `--shell-init <SHELL>` | Print the setup script for `bash`, `zsh`, `fish`, `powershell` or `cmd`. |
 | `-h`, `--help` | Show help. |
 | `-V`, `--version` | Show the version. |
 
@@ -248,6 +254,110 @@ question, or add this to `~/.zshrc`:
 ```sh
 alias manny='noglob manny'
 ```
+
+## Windows
+
+manny runs in the Command Prompt (cmd), Windows PowerShell 5.1 and PowerShell
+7. The three share almost no syntax, so manny finds out which one it was
+started from and tells Claude, along with the Windows version:
+
+```console
+C:\> manny count the lines in data.txt
+type data.txt | find /c /v ""
+```
+
+```console
+PS C:\> manny count the lines in data.txt
+@(Get-Content -Path data.txt).Count
+```
+
+In cmd you get cmd's own commands and the programs that come with Windows,
+and a `powershell -Command "..."` line where cmd has no good way to do the
+job. Windows PowerShell 5.1 gets nothing that only PowerShell 7 has, such as
+`&&`. Started from Git Bash, manny answers in bash.
+
+If it ever picks the wrong shell, name it: set `MANNY_SHELL` to `cmd`,
+`powershell` (5.1), `pwsh` (7) or `bash`.
+
+`manny update` works in all three and gives the command in the shell's own
+form. `manny setup` does not cover PowerShell and cmd yet, so the steps for
+them are below. In Git Bash it works as on Linux.
+
+### Install on Windows
+
+Install Rust with `rustup-init.exe` from [rustup.rs](https://rustup.rs). It
+offers to install Microsoft's C++ build tools, which Rust needs. Then, in a
+new terminal:
+
+```powershell
+cargo install --locked --git https://github.com/sophware/manny
+```
+
+### API key on Windows
+
+The environment variables work as everywhere else. The config file is
+`%APPDATA%\manny\config`. In PowerShell:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:APPDATA\manny" | Out-Null
+Set-Content "$env:APPDATA\manny\config" 'api_key = sk-ant-...'
+```
+
+In cmd:
+
+```bat
+mkdir "%APPDATA%\manny"
+echo api_key = sk-ant-...> "%APPDATA%\manny\config"
+```
+
+### PowerShell setup
+
+Add one line to your profile and open a new window:
+
+```powershell
+if (-not (Test-Path $PROFILE)) { New-Item -ItemType File -Force $PROFILE | Out-Null }
+Add-Content $PROFILE 'manny --shell-init powershell | Out-String | Invoke-Expression'
+```
+
+Windows PowerShell and PowerShell 7 each have their own profile, so do it in
+each one you use. Windows PowerShell only loads a profile once scripts are
+allowed: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
+After that it works as in bash. The command goes into your history, so Up
+brings it to the prompt, and **Ctrl+G** turns the words on your prompt into a
+command:
+
+```console
+PS C:\> manny count the lines in data.txt
+@(Get-Content -Path data.txt).Count
+Press Up to edit or run it.
+PS C:\> @(Get-Content -Path data.txt).Count▌
+```
+
+### cmd setup
+
+cmd has no startup file and no history a program can add to. Run this once
+instead:
+
+```bat
+reg add "HKCU\Software\Microsoft\Command Processor" /v AutoRun /d "doskey manny=manny.exe --fill $*" /f
+```
+
+Every Command Prompt opened after that types the command onto your next
+prompt, as zsh and fish do:
+
+```console
+C:\> manny count the lines in data.txt
+C:\> type data.txt | find /c /v ""▌
+```
+
+Nothing has run yet. Press Enter to run it, edit it first, or press Esc to
+drop it. Batch files and pipes still get the plain command. There is no
+Ctrl+G in cmd.
+
+That `reg add` replaces an AutoRun value that is already there. Check first
+with `reg query "HKCU\Software\Microsoft\Command Processor" /v AutoRun`, and if
+it shows one, put it in front of the `doskey` part with ` & ` between the two.
 
 ## Exit codes
 
@@ -288,7 +398,11 @@ in a home folder made for the test.
 cargo build --release && tests/prompt.sh
 ```
 
-Every push and pull request is built and tested on Linux and macOS by
+`tests/prompt_windows.py` does the same on Windows for cmd, Windows PowerShell
+and PowerShell 7, each in a pseudo console. It needs the `pywinpty` and `pyte`
+packages.
+
+Every push and pull request is built and tested on Linux, macOS and Windows by
 `.github/workflows/ci.yml`, shell setup included.
 
 [bench/](bench/README.md) measures manny on lxask's published evaluation sets:

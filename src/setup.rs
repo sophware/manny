@@ -8,6 +8,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 /// Where the source was when this binary was built.
@@ -107,6 +108,7 @@ pub fn detect_shell() -> Option<Shell> {
         .or_else(|| env::var("SHELL").ok().as_deref().and_then(Shell::from_name))
 }
 
+#[cfg(unix)]
 fn parent_process_name() -> Option<String> {
     // SAFETY: getppid cannot fail and touches no memory.
     let parent = unsafe { libc::getppid() };
@@ -115,6 +117,12 @@ fn parent_process_name() -> Option<String> {
     }
     let output = Command::new("ps").args(["-o", "comm=", "-p", &parent.to_string()]).output().ok()?;
     String::from_utf8(output.stdout).ok()
+}
+
+/// Windows has its own way to find the shell: `windows::shell_name`.
+#[cfg(not(unix))]
+fn parent_process_name() -> Option<String> {
+    None
 }
 
 /// What `manny setup` looks at. All of it is read, none of it written.
@@ -168,7 +176,8 @@ pub fn look(
         rc_file,
         login_text: login_file.as_ref().and_then(|file| fs::read_to_string(file).ok()),
         login_file,
-        on_path: env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|dir| dir.join("manny").is_file()),
+        on_path: env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .any(|dir| dir.join("manny").is_file() || dir.join("manny.exe").is_file()),
         bin_dir: env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)),
         key_in_env,
         key_in_config,

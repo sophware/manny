@@ -5,10 +5,12 @@
 
 mod pick;
 mod setup;
+mod windows;
 
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
@@ -25,7 +27,7 @@ const MAX_TOKENS: u32 = 4096;
 /// The picker takes one keypress per choice, so the list stops at 9.
 const MAX_CHOICES: usize = 9;
 
-/// `{INSTALL}` and `{UPDATE}` stand for commands that `help` fills in.
+/// `{STEPS}`, `{INSTALL}` and `{UPDATE}` stand for text that `help` fills in.
 const HELP: &str = "\
 manny: ask in plain words, get the shell command
 
@@ -43,10 +45,59 @@ OPTIONS:
                            (1 to 9). -3 is short for -n 3
         --pick             Choose between several commands with a keypress and
                            print only that one. The shell setup uses this
-        --shell-init <SH>  Print the setup script for bash, zsh or fish
+        --fill             Like --pick, but type the command onto the prompt
+                           instead of printing it. Windows only; the cmd
+                           setup uses this
+        --shell-init <SH>  Print the setup script for bash, zsh, fish,
+                           powershell or cmd
     -h, --help             Show this help
     -V, --version          Show the version
 
+{STEPS}
+
+UPDATE:
+    manny update
+    It gives you the command for the way this copy was installed:
+        {UPDATE}
+    Open a new terminal afterwards to load the new shell setup.
+
+SHELL SETUP, one line in your shell's startup file (`manny setup` checks it):
+    ~/.bashrc                     eval \"$(manny --shell-init bash)\"
+    ~/.zshrc                      eval \"$(manny --shell-init zsh)\"
+    ~/.config/fish/config.fish    manny --shell-init fish | source
+    PowerShell's $PROFILE         manny --shell-init powershell | Out-String | Invoke-Expression
+    cmd                           has no startup file: see `manny --shell-init cmd`
+bash also needs its login file (~/.bash_profile) to load ~/.bashrc, because
+ssh and every new terminal window on macOS read only that one:
+    [ -r ~/.bashrc ] && . ~/.bashrc
+After that, `manny <request>` puts the command on your prompt (zsh, fish,
+cmd) or in your history, one Up away (bash, PowerShell), and Ctrl+G turns
+the words already on your prompt into a command (not in cmd). `manny setup`
+and `manny update` hand over their commands the same way.
+
+API KEY (first one found wins):
+    MANNY_API_KEY, then ANTHROPIC_API_KEY, then `api_key = ...` in
+    ~/.config/manny/config (on Windows, %APPDATA%\\manny\\config)
+
+The config file may also set `model = ...`. MANNY_MODEL overrides it.
+MANNY_TIMING=1 also prints how long the answer took and what it used.
+To ask about the word `setup` or `update` alone, put -- before it.
+manny only prints commands. It never runs them.";
+
+/// The INSTALL section of the help, for the system this copy was built for.
+const INSTALL_STEPS: &str = if cfg!(windows) {
+    "\
+INSTALL on a new machine:
+    1. Rust, with rustup-init.exe from https://rustup.rs. It offers to set
+       up Microsoft's C++ build tools, which Rust needs. Open a new
+       terminal afterwards.
+    2. manny:
+           {INSTALL}
+    3. Your API key, as one line in %APPDATA%\\manny\\config:
+           api_key = sk-ant-...
+    4. The shell setup below, for PowerShell or cmd."
+} else {
+    "\
 INSTALL on a new machine:
     1. A C compiler:
            sudo apt install build-essential     (Debian, Ubuntu)
@@ -59,37 +110,24 @@ INSTALL on a new machine:
            manny setup
        It checks them and gives you the command for what is missing. Run
        that, and repeat until it says everything is set up. If `manny` is
-       not found yet, start it as ~/.cargo/bin/manny setup
-
-UPDATE:
-    manny update
-    It gives you the command for the way this copy was installed:
-        {UPDATE}
-    Open a new terminal afterwards to load the new shell setup.
-
-SHELL SETUP, one line in your shell's startup file (`manny setup` checks it):
-    ~/.bashrc                     eval \"$(manny --shell-init bash)\"
-    ~/.zshrc                      eval \"$(manny --shell-init zsh)\"
-    ~/.config/fish/config.fish    manny --shell-init fish | source
-bash also needs its login file (~/.bash_profile) to load ~/.bashrc, because
-ssh and every new terminal window on macOS read only that one:
-    [ -r ~/.bashrc ] && . ~/.bashrc
-After that, `manny <request>` puts the command on your prompt (zsh, fish)
-or in your history, one Up away (bash), and Ctrl+G turns the words already
-on your prompt into a command. `manny setup` and `manny update` hand over
-their commands the same way.
-
-API KEY (first one found wins):
-    MANNY_API_KEY, then ANTHROPIC_API_KEY, then `api_key = ...` in
-    ~/.config/manny/config
-
-The config file may also set `model = ...`. MANNY_MODEL overrides it.
-MANNY_TIMING=1 also prints how long the answer took and what it used.
-To ask about the word `setup` or `update` alone, put -- before it.
-manny only prints commands. It never runs them.";
+       not found yet, start it as ~/.cargo/bin/manny setup"
+};
 
 fn help() -> String {
-    HELP.replace("{INSTALL}", setup::INSTALL).replace("{UPDATE}", &setup::update_command())
+    HELP.replace("{STEPS}", INSTALL_STEPS)
+        .replace("{INSTALL}", setup::INSTALL)
+        .replace("{UPDATE}", &update_command())
+}
+
+/// The command that updates this copy of manny, written for the shell it
+/// will be run in.
+fn update_command() -> String {
+    if cfg!(windows) {
+        if let Some(command) = windows::update_command(windows::shell_name()) {
+            return command;
+        }
+    }
+    setup::update_command()
 }
 
 /// What went wrong, with the exit code that tells scripts which kind it was.
@@ -148,18 +186,41 @@ fn parse_config(text: &str) -> Config {
     config
 }
 
-fn config_path() -> Option<PathBuf> {
-    let base = match env::var_os("XDG_CONFIG_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from(env::var_os("HOME")?).join(".config"),
-    };
-    Some(base.join("manny").join("config"))
+/// The config file as messages name it.
+const CONFIG_FILE: &str = if cfg!(windows) { r"%APPDATA%\manny\config" } else { "~/.config/manny/config" };
+
+/// Where the config file may be, the preferred place first.
+fn config_paths() -> Vec<PathBuf> {
+    let folder = |name: &str| env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    if let Some(base) = folder("XDG_CONFIG_HOME") {
+        return vec![base.join("manny").join("config")];
+    }
+    let mut paths = Vec::new();
+    if cfg!(windows) {
+        paths.extend(folder("APPDATA").map(|base| base.join("manny").join("config")));
+    }
+    // On Windows this is also where `~/.config` is for Git Bash, so a file
+    // made by following the Linux steps there is found.
+    let home = folder("HOME").or_else(|| if cfg!(windows) { folder("USERPROFILE") } else { None });
+    paths.extend(home.map(|home| home.join(".config").join("manny").join("config")));
+    paths
+}
+
+/// Windows PowerShell's `>` and older versions of Notepad save text as
+/// UTF-16, or as UTF-8 behind a byte-order mark. Both are read as text.
+fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)).into_owned()
 }
 
 fn load_config() -> Config {
-    config_path()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .map(|text| parse_config(&text))
+    config_paths()
+        .iter()
+        .find_map(|path| fs::read(path).ok())
+        .map(|bytes| parse_config(&decode_text(&bytes)))
         .unwrap_or_default()
 }
 
@@ -187,6 +248,9 @@ struct Cli {
     /// The shell integration is reading stdout and will put what it finds on
     /// the prompt, so only a command may go there.
     pick: bool,
+    /// As `pick`, and the command is to be typed onto the prompt from here
+    /// instead of printed.
+    fill: bool,
 }
 
 fn parse_choices(value: &str) -> Result<usize, Failure> {
@@ -200,6 +264,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Failure> {
     let mut model = None;
     let mut choices = 1;
     let mut pick = false;
+    let mut fill = false;
     let mut words: Vec<&str> = Vec::new();
     let mut i = 0;
     let mut options_done = false;
@@ -210,17 +275,20 @@ fn parse_args(args: &[String]) -> Result<Cli, Failure> {
         } else if arg == "--" {
             options_done = true;
         } else if arg == "-h" || arg == "--help" {
-            return Ok(Cli { invocation: Invocation::Help, pick });
+            return Ok(Cli { invocation: Invocation::Help, pick, fill });
         } else if arg == "-V" || arg == "--version" {
-            return Ok(Cli { invocation: Invocation::Version, pick });
+            return Ok(Cli { invocation: Invocation::Version, pick, fill });
         } else if arg == "--pick" {
             pick = true;
+        } else if arg == "--fill" {
+            pick = true;
+            fill = true;
         } else if arg == "--shell-init" {
             i += 1;
-            let shell = args.get(i).ok_or_else(|| Failure::usage("--shell-init needs bash, zsh or fish"))?;
-            return Ok(Cli { invocation: Invocation::ShellInit(shell.clone()), pick });
+            let shell = args.get(i).ok_or_else(|| Failure::usage(format!("--shell-init needs {SHELL_INIT_NAMES}")))?;
+            return Ok(Cli { invocation: Invocation::ShellInit(shell.clone()), pick, fill });
         } else if let Some(shell) = arg.strip_prefix("--shell-init=") {
-            return Ok(Cli { invocation: Invocation::ShellInit(shell.to_string()), pick });
+            return Ok(Cli { invocation: Invocation::ShellInit(shell.to_string()), pick, fill });
         } else if arg == "-n" || arg == "--choices" {
             i += 1;
             let value = args.get(i).ok_or_else(|| Failure::usage(format!("{arg} needs a number")))?;
@@ -252,29 +320,38 @@ fn parse_args(args: &[String]) -> Result<Cli, Failure> {
             _ => None,
         };
         if let Some(invocation) = invocation {
-            return Ok(Cli { invocation, pick });
+            return Ok(Cli { invocation, pick, fill });
         }
     }
     let question = words.join(" ").trim().to_string();
     if question.is_empty() {
         return Err(Failure::usage("nothing to ask. Try: manny find files bigger than 1GB in my home folder"));
     }
-    Ok(Cli { invocation: Invocation::Ask { question, model, choices }, pick })
+    Ok(Cli { invocation: Invocation::Ask { question, model, choices }, pick, fill })
 }
+
+/// The shells `--shell-init` has a script for, as messages list them.
+const SHELL_INIT_NAMES: &str = "bash, zsh, fish, powershell or cmd";
 
 fn shell_init(shell: &str) -> Result<&'static str, Failure> {
     match shell {
         "bash" => Ok(include_str!("../shell/manny.bash")),
         "zsh" => Ok(include_str!("../shell/manny.zsh")),
         "fish" => Ok(include_str!("../shell/manny.fish")),
-        other => Err(Failure::usage(format!("no setup script for {other}. Choose bash, zsh or fish"))),
+        // One script serves Windows PowerShell 5.1 and PowerShell 7.
+        "powershell" | "pwsh" => Ok(include_str!("../shell/manny.ps1")),
+        "cmd" => Ok(include_str!("../shell/manny.cmd")),
+        other => Err(Failure::usage(format!("no setup script for {other}. Choose {SHELL_INIT_NAMES}"))),
     }
 }
 
 /// The system's name, so answers use the right package manager, paths and
-/// flags: the distribution from /etc/os-release on Linux, or macOS and its
-/// version.
+/// flags: the distribution from /etc/os-release on Linux, or macOS or
+/// Windows and its version.
 fn distro() -> String {
+    if cfg!(windows) {
+        return windows::system_name();
+    }
     if cfg!(target_os = "macos") {
         return match macos_version() {
             Some(version) => format!("macOS {version}"),
@@ -298,6 +375,10 @@ fn macos_version() -> Option<String> {
 }
 
 fn shell() -> String {
+    // Windows has no SHELL, and its shells differ too much to assume one.
+    if cfg!(windows) {
+        return windows::shell_label(windows::shell_name());
+    }
     env::var("SHELL")
         .ok()
         .and_then(|path| path.rsplit('/').next().map(str::to_string))
@@ -390,6 +471,9 @@ free percentage that `memory_pressure` prints.",
 
 /// Notes for the system prompt that only apply on some systems.
 fn platform_notes() -> Option<String> {
+    if cfg!(windows) {
+        return Some(windows::notes(windows::shell_name()));
+    }
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -529,8 +613,9 @@ fn api_error_message(status: u16, body: &str) -> String {
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
         .unwrap_or_else(|| body.trim().chars().take(200).collect());
+    let key_rejected = format!("the API key was rejected. Check MANNY_API_KEY or {CONFIG_FILE}");
     let summary = match status {
-        401 => "the API key was rejected. Check MANNY_API_KEY or ~/.config/manny/config",
+        401 => key_rejected.as_str(),
         403 => "this API key is not allowed to do that",
         404 => "the model was not found. Check --model or MANNY_MODEL",
         413 => "the request was too large",
@@ -696,15 +781,40 @@ fn ask(
     extract_command(&response)
 }
 
+/// The shell `manny setup` is for when none was named. On Windows that is
+/// the one manny was started from, which may be the bash of Git Bash.
+fn setup_shell() -> Option<setup::Shell> {
+    if cfg!(windows) {
+        return setup::Shell::from_name(windows::shell_name());
+    }
+    setup::detect_shell()
+}
+
+/// Gives a command to whoever asked for it: typed onto the prompt where
+/// --fill asked for that and the console lets a program do it, printed
+/// otherwise.
+fn hand_over(command: &str, fill: bool) {
+    if !(fill && pick::type_onto_prompt(command)) {
+        println!("{command}");
+    }
+}
+
 /// `manny setup`: says what is in place on stderr, and prints the command
 /// for the first thing that is missing on stdout, where the shell setup
 /// picks it up like any suggested command.
-fn run_setup(named: Option<setup::Shell>, from_shell_setup: bool) -> Result<(), Failure> {
-    let shell = named.or_else(setup::detect_shell).ok_or_else(|| {
-        Failure::usage("could not tell which shell you use. Say which: manny setup bash (or zsh, or fish)")
+fn run_setup(named: Option<setup::Shell>, from_shell_setup: bool, fill: bool) -> Result<(), Failure> {
+    let shell = named.or_else(setup_shell).ok_or_else(|| {
+        // cmd and PowerShell are set up in ways `manny setup` does not check yet.
+        Failure::usage(if cfg!(windows) {
+            "manny setup does not cover PowerShell and cmd yet. The line to add is at the top of \
+`manny --shell-init powershell` and of `manny --shell-init cmd`"
+        } else {
+            "could not tell which shell you use. Say which: manny setup bash (or zsh, or fish)"
+        })
     })?;
     let key_in_env = ["MANNY_API_KEY", "ANTHROPIC_API_KEY"].into_iter().find(|name| env_nonempty(name).is_some());
-    let machine = setup::look(shell, config_path(), key_in_env, load_config().api_key.is_some())
+    let config_file = config_paths().into_iter().next();
+    let machine = setup::look(shell, config_file, key_in_env, load_config().api_key.is_some())
         .ok_or_else(|| Failure::config("HOME is not set, so there are no startup files to check"))?;
     let plan = setup::plan(&machine);
 
@@ -714,8 +824,7 @@ fn run_setup(named: Option<setup::Shell>, from_shell_setup: bool) -> Result<(), 
     }
     // Run straight from a terminal, not through the shell setup, which has
     // its own way of handing the command over.
-    // SAFETY: isatty only looks at the descriptor it is given.
-    let bare = !from_shell_setup && unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
+    let bare = !from_shell_setup && io::stdout().is_terminal();
     let Some(step) = plan.steps.first() else {
         if plan.checks.iter().all(|(done, _)| *done) {
             eprintln!("Everything is set up.");
@@ -733,7 +842,7 @@ fn run_setup(named: Option<setup::Shell>, from_shell_setup: bool) -> Result<(), 
     } else {
         eprintln!("{}", step.about);
     }
-    println!("{}", step.command);
+    hand_over(&step.command, fill);
     if bare {
         eprintln!("Copy that line and run it. Nothing has changed yet.");
     }
@@ -743,7 +852,13 @@ fn run_setup(named: Option<setup::Shell>, from_shell_setup: bool) -> Result<(), 
 fn run() -> Result<(), Failure> {
     let started = Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
-    let cli = parse_args(&args)?;
+    let mut cli = parse_args(&args)?;
+    // --fill is for a prompt to type onto. With a pipe or a file on either
+    // side there is none, and the plain command is what is wanted.
+    if cli.fill && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        cli.fill = false;
+        cli.pick = false;
+    }
     // With --pick, stdout is what lands on the prompt, so text that is not a
     // command to run goes to the terminal through stderr instead.
     let inform = |text: &str| if cli.pick { eprintln!("{text}") } else { println!("{text}") };
@@ -761,10 +876,10 @@ fn run() -> Result<(), Failure> {
             return Ok(());
         }
         Invocation::Update => {
-            println!("{}", setup::update_command());
+            hand_over(&update_command(), cli.fill);
             return Ok(());
         }
-        Invocation::Setup(shell) => return run_setup(shell, cli.pick),
+        Invocation::Setup(shell) => return run_setup(shell, cli.pick, cli.fill),
         Invocation::Ask { question, model, choices } => (question, model, choices),
     };
 
@@ -773,9 +888,9 @@ fn run() -> Result<(), Failure> {
         .or_else(|| env_nonempty("ANTHROPIC_API_KEY"))
         .or(config.api_key)
         .ok_or_else(|| {
-            Failure::config(
-                "no API key found. Set MANNY_API_KEY, or put `api_key = ...` in ~/.config/manny/config",
-            )
+            Failure::config(format!(
+                "no API key found. Set MANNY_API_KEY, or put `api_key = ...` in {CONFIG_FILE}"
+            ))
         })?;
     let model = model_flag
         .or_else(|| env_nonempty("MANNY_MODEL"))
@@ -810,7 +925,7 @@ fn run() -> Result<(), Failure> {
         pick::discard_typeahead();
         0
     };
-    println!("{}", commands[chosen]);
+    hand_over(&commands[chosen], cli.fill);
     Ok(())
 }
 
@@ -837,7 +952,7 @@ mod tests {
     fn asking(question: &str, model: Option<&str>, choices: usize, pick: bool) -> Cli {
         let invocation =
             Invocation::Ask { question: question.into(), model: model.map(str::to_string), choices };
-        Cli { invocation, pick }
+        Cli { invocation, pick, fill: false }
     }
 
     #[test]
@@ -882,12 +997,22 @@ mod tests {
     #[test]
     fn pick_is_remembered_for_help_and_version_too() {
         assert_eq!(parse_args(&args(&["--pick", "-3", "hi"])).unwrap(), asking("hi", None, 3, true));
-        assert_eq!(parse_args(&args(&["--pick", "--help"])).unwrap(), Cli { invocation: Invocation::Help, pick: true });
-        assert_eq!(parse_args(&args(&["-V"])).unwrap(), Cli { invocation: Invocation::Version, pick: false });
+        assert_eq!(parse_args(&args(&["--pick", "--help"])).unwrap(), Cli { invocation: Invocation::Help, pick: true, fill: false });
+        assert_eq!(
+            parse_args(&args(&["-V"])).unwrap(),
+            Cli { invocation: Invocation::Version, pick: false, fill: false }
+        );
     }
 
     #[test]
-    fn shell_init_names_a_shell_and_knows_three() {
+    fn fill_also_picks() {
+        let parsed = parse_args(&args(&["--fill", "-3", "hi"])).unwrap();
+        assert!(parsed.pick && parsed.fill);
+        assert_eq!(parsed.invocation, asking("hi", None, 3, false).invocation);
+    }
+
+    #[test]
+    fn shell_init_names_a_shell_and_knows_five() {
         for form in [&["--shell-init", "zsh"][..], &["--shell-init=zsh"][..]] {
             assert_eq!(parse_args(&args(form)).unwrap().invocation, Invocation::ShellInit("zsh".into()));
         }
@@ -895,7 +1020,13 @@ mod tests {
         for shell in ["bash", "zsh", "fish"] {
             assert!(shell_init(shell).unwrap().contains("command manny --pick"));
         }
-        assert_eq!(shell_init("tcsh").unwrap_err().code, 2);
+        assert!(shell_init("powershell").unwrap().contains("AddToHistory"));
+        assert_eq!(shell_init("pwsh").unwrap(), shell_init("powershell").unwrap());
+        assert!(shell_init("cmd").unwrap().contains("doskey manny=manny.exe --fill $*"));
+        // PowerShell and cmd read these in the console's code page, which
+        // only agrees with UTF-8 on ASCII.
+        assert!(shell_init("powershell").unwrap().is_ascii() && shell_init("cmd").unwrap().is_ascii());
+        assert!(shell_init("tcsh").unwrap_err().message.contains("powershell or cmd"));
     }
 
     #[test]
@@ -905,7 +1036,7 @@ mod tests {
         assert_eq!(invocation(&["setup"]), Invocation::Setup(None));
         assert_eq!(invocation(&["setup", "zsh"]), Invocation::Setup(Some(setup::Shell::Zsh)));
         // The shell setup passes --pick along.
-        assert_eq!(parse_args(&args(&["--pick", "update"])).unwrap(), Cli { invocation: Invocation::Update, pick: true });
+        assert_eq!(parse_args(&args(&["--pick", "update"])).unwrap(), Cli { invocation: Invocation::Update, pick: true, fill: false });
         // Anything longer, or anything after `--`, is a question.
         assert_eq!(parse_args(&args(&["update", "all", "packages"])).unwrap(), asking("update all packages", None, 1, false));
         assert_eq!(parse_args(&args(&["setup", "nginx"])).unwrap(), asking("setup nginx", None, 1, false));
@@ -916,7 +1047,7 @@ mod tests {
     fn help_covers_installing_and_updating() {
         let help = help();
         assert!(help.contains("INSTALL on a new machine:") && help.contains(setup::INSTALL));
-        assert!(help.contains("UPDATE:") && help.contains(&setup::update_command()));
+        assert!(help.contains("UPDATE:") && help.contains(&update_command()));
         assert!(!help.contains('{'), "a placeholder was left in:\n{help}");
     }
 
@@ -953,6 +1084,8 @@ mod tests {
         );
     }
 
+    // The paths are Unix ones, which Windows splits and judges differently.
+    #[cfg(unix)]
     #[test]
     fn finds_gnu_tools_on_path() {
         let path = OsStr::new(
@@ -1000,8 +1133,17 @@ mod tests {
     }
 
     #[test]
-    fn only_macos_gets_platform_notes() {
-        assert_eq!(platform_notes().is_some(), cfg!(target_os = "macos"));
+    fn only_macos_and_windows_get_platform_notes() {
+        assert_eq!(platform_notes().is_some(), cfg!(any(target_os = "macos", windows)));
+    }
+
+    #[test]
+    fn config_text_is_read_whatever_windows_saved_it_as() {
+        let utf16: Vec<u8> =
+            [0xff, 0xfe].into_iter().chain("api_key = k\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(parse_config(&decode_text(&utf16)).api_key.as_deref(), Some("k"));
+        assert_eq!(parse_config(&decode_text(b"\xef\xbb\xbfapi_key = k\r\n")).api_key.as_deref(), Some("k"));
+        assert_eq!(parse_config(&decode_text(b"api_key = k\n")).api_key.as_deref(), Some("k"));
     }
 
     #[cfg(target_os = "macos")]
