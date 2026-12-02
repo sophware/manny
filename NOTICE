@@ -1,0 +1,73 @@
+manny
+=====
+
+manny's own code (everything in this repository unless stated below) is under
+the MIT License; see LICENSE.
+
+manny is modelled on lxask, by Aaron Thomas (arxhr007):
+
+    https://github.com/arxhr007/lxask
+
+lxask's code is licensed under the MIT License:
+
+    Copyright (c) 2026 Aaron Thomas (arxhr007)
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+Code adapted from lxask
+-----------------------
+
+These parts of manny were adapted from lxask at commit 8627954 (version 1.5.15)
+and keep the notice above:
+
+- shell/manny.bash, shell/manny.zsh, shell/manny.fish: the Ctrl+G key bindings
+  (`__manny_ask_line`) began as the `--shell-init` scripts in lxask's
+  rust/crates/lxask/src/shell.rs. The `manny` wrapper functions in the same
+  files, which put a suggested command into history or onto the prompt, are
+  manny's own.
+- bench/bench.py: `_WRAPPERS`, `part_handled` and `score_text` are a port of the
+  pass rules in lxask's scripts/eval.py, so that manny's one-line answers are
+  judged the way lxask judges its own.
+
+lxask's evaluation sets and judge
+---------------------------------
+
+`python3 bench/bench.py setup` fetches lxask at the commit above into
+bench/.cache/, which is not part of this repository, and the benchmark runs
+lxask's own code and data from there: evalsets/*.jsonl, scripts/exec_eval.py
+(the sandbox), scripts/nl2bash.py and the `programs_run` parser of its Rust
+core, and scripts/build_precision_tasks.py from the commit that reported its
+73.8% (ae0b57f). None of it is copied into manny's repository; bench/results/
+holds manny's answers and verdicts, keyed by set and line number, and not the
+questions.
+
+In lxask's repository those files are licensed as follows (see its LICENSE,
+NOTICE and evalsets/nl2bash_test.NOTICE):
+
+- lxask's code, and the evaluation sets its author wrote or generated: the MIT
+  License above.
+- evalsets/nl2bash_test.jsonl: derived from NL2Bash, by Xi Victoria Lin et al.
+  (https://github.com/TellinaTool/nl2bash), licensed under the GNU General
+  Public License v3.0.
+- evalsets/tldr_heldout.jsonl: made from tldr-pages, (c) the tldr-pages
+  contributors (https://github.com/tldr-pages/tldr), licensed under the
+  Creative Commons Attribution 4.0 International License.
+
+The lxask numbers quoted in bench/ and its results are lxask's published
+measurements, from its README and docs/accuracy.md at that commit.

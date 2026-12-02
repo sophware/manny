@@ -7,6 +7,9 @@
 #   Ctrl+G            turns the words on your prompt into a command
 #
 # Nothing runs until you press Enter on it.
+#
+# The Ctrl+G binding is adapted from lxask's (https://github.com/arxhr007/lxask,
+# MIT License, Copyright (c) 2026 Aaron Thomas). See NOTICE in the manny repository.
 
 # Ctrl+G: ask about the words on the prompt and replace them with the answer.
 __manny_ask_line() {

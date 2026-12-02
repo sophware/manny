@@ -7,6 +7,12 @@ judge score the answers.
 
 Results of the last full run, and how to read them: [results/2026-12-01](results/2026-12-01/README.md).
 
+The sets and the judge stay lxask's: `setup` fetches them into `bench/.cache/`,
+which is not part of this repository. `bench.py` itself carries a port of the
+pass rules in lxask's `scripts/eval.py`. lxask's licence notice, what was
+ported, and the licences of the sets (one is derived from NL2Bash under the
+GPL-3.0, one from tldr-pages under CC BY 4.0) are in [NOTICE](../NOTICE).
+
 ## What is measured
 
 Every question is one run of the `manny` program, as a person would run it. The

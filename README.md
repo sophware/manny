@@ -19,6 +19,41 @@ and an Anthropic API key. HTTPS certificates are checked against your system's c
 store, so a certificate authority your machine trusts (a company proxy's, say)
 is trusted here too.
 
+## Thanks to lxask
+
+manny is modelled on [lxask](https://github.com/arxhr007/lxask) by Aaron
+Thomas ([arxhr007](https://github.com/arxhr007)), a Linux command assistant
+that runs a small model on your own machine, offline. manny does the same job
+with a hosted model instead, to get fewer wrong answers, and gives up lxask's
+privacy and offline use to do it. What manny takes from lxask:
+
+- **The idea and the shape of the tool.** Ask in plain words, get one
+  command, and the program never runs anything. The example at the top of
+  this page is lxask's own, and the wording of this README follows its lead
+  in places.
+- **Ctrl+G and `--shell-init`.** Turning the words on your prompt into a
+  command with Ctrl+G is lxask's feature, down to the flag that prints the
+  shell setup. manny's Ctrl+G bindings for bash, zsh and fish in
+  [shell/](shell/) began as lxask's scripts and were adapted to manny's
+  picker; the `manny` wrapper functions beside them, which put the command
+  into history or onto the prompt, are manny's own.
+- **The benchmark and the quality bar.** [bench/](bench/README.md) asks manny
+  the 1,297 questions in lxask's 14 published evaluation sets and has lxask's
+  own judge score the answers: its sandbox, its parser for which programs a
+  command runs, and the builder that writes its 160 strict tasks. `bench.py
+  setup` fetches them from lxask's repository at a pinned commit; they are not
+  copied here. `bench.py` does carry a port of the pass rules from lxask's
+  `scripts/eval.py`, so one-line answers are judged as lxask judges its own.
+  The four numbers on lxask's "How good is it" panel are what manny was built
+  to beat, and every results table quotes lxask's published numbers beside
+  manny's.
+
+The rest is manny's own: the prompt, the API client, the picker, `setup` and
+`update`, and the macOS and Windows support. lxask's code is under the MIT
+License, Copyright (c) 2026 Aaron Thomas (arxhr007); its notice, the list of
+adapted parts and the licences of the evaluation sets are in
+[NOTICE](NOTICE).
+
 ## Install
 
 On a new machine, four steps. `manny --help` lists them too.
@@ -410,5 +445,6 @@ packages.
 Every push and pull request is built and tested on Linux, macOS and Windows by
 `.github/workflows/ci.yml`, shell setup included.
 
-[bench/](bench/README.md) measures manny on lxask's published evaluation sets:
-how often the command is right, and how long it takes from Enter to command.
+[bench/](bench/README.md) measures manny on [lxask](#thanks-to-lxask)'s
+published evaluation sets: how often the command is right, and how long it
+takes from Enter to command.
