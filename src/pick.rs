@@ -4,10 +4,12 @@
 //! free for the command that was chosen.
 
 use std::env;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, RawFd};
+
+#[cfg_attr(windows, path = "pick/windows.rs")]
+#[cfg_attr(not(windows), path = "pick/unix.rs")]
+mod terminal;
+
+use terminal::Terminal;
 
 #[derive(Debug, PartialEq)]
 pub enum Choice {
@@ -39,9 +41,8 @@ fn key(byte: u8, count: usize) -> Key {
     }
 }
 
-fn styled() -> bool {
-    env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
-        && env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb")
+fn styled(terminal: &mut Terminal) -> bool {
+    env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()) && terminal.supports_styles()
 }
 
 fn menu(commands: &[String], styled: bool) -> String {
@@ -57,94 +58,44 @@ fn menu(commands: &[String], styled: bool) -> String {
     text
 }
 
-/// Keeps the terminal in single-keypress mode until dropped.
-struct KeypressMode {
-    fd: RawFd,
-    saved: libc::termios,
-}
-
-impl KeypressMode {
-    fn enter(tty: &File) -> Option<KeypressMode> {
-        let fd = tty.as_raw_fd();
-        let mut saved = MaybeUninit::<libc::termios>::uninit();
-        // SAFETY: `fd` is an open terminal and `saved` is a valid place for
-        // tcgetattr to write, which it has done whenever it returns 0.
-        let saved = unsafe {
-            if libc::tcgetattr(fd, saved.as_mut_ptr()) != 0 {
-                return None;
-            }
-            saved.assume_init()
-        };
-        let mut mode = saved;
-        // No waiting for Enter, no echo, and Ctrl+C arrives as a key so the
-        // terminal is always put back before manny exits.
-        mode.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
-        mode.c_cc[libc::VMIN] = 1;
-        mode.c_cc[libc::VTIME] = 0;
-        // SAFETY: `mode` is a complete termios copied from the one above.
-        // TCSAFLUSH also drops keys typed before the list was on screen.
-        if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &mode) } != 0 {
-            return None;
-        }
-        Some(KeypressMode { fd, saved })
-    }
-
-    /// Whether another byte arrives within a moment, as it does for the rest
-    /// of an arrow key's sequence but not after Esc pressed alone.
-    fn more_follows(&self) -> bool {
-        let mut poll = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd is passed, with a count of one.
-        unsafe { libc::poll(&mut poll, 1, 50) > 0 }
-    }
-}
-
-impl Drop for KeypressMode {
-    fn drop(&mut self) {
-        // SAFETY: restores the settings read from this same terminal.
-        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved) };
-    }
-}
-
-fn open_terminal() -> Option<File> {
-    OpenOptions::new().read(true).write(true).open("/dev/tty").ok()
-}
-
 /// Throws away keys typed while the answer was on its way. The command is
 /// about to land on a prompt where Enter runs it, and an Enter pressed before
 /// the command could be read must not be the one that does.
 pub fn discard_typeahead() {
-    if let Some(tty) = open_terminal() {
-        // SAFETY: the descriptor is an open terminal for the whole call.
-        unsafe { libc::tcflush(tty.as_raw_fd(), libc::TCIFLUSH) };
+    if let Some(terminal) = Terminal::open() {
+        terminal.discard_typeahead();
     }
+}
+
+/// Types the command onto the prompt the shell is about to show, where the
+/// terminal lets a program do that. False means it is still to be printed.
+pub fn type_onto_prompt(command: &str) -> bool {
+    Terminal::open().is_some_and(|terminal| terminal.type_text(command))
 }
 
 /// Shows the commands as a numbered list and waits for one keypress.
 pub fn choose(commands: &[String]) -> Choice {
-    let Some(mut tty) = open_terminal() else { return Choice::NoTerminal };
-    let Some(mode) = KeypressMode::enter(&tty) else { return Choice::NoTerminal };
-    let styled = styled();
-    if tty.write_all(menu(commands, styled).as_bytes()).is_err() {
+    let Some(mut terminal) = Terminal::open() else { return Choice::NoTerminal };
+    if !terminal.keypress_mode() {
+        return Choice::NoTerminal;
+    }
+    let styled = styled(&mut terminal);
+    if !terminal.write(&menu(commands, styled)) {
         return Choice::NoTerminal;
     }
 
-    let mut byte = [0u8; 1];
     let choice = loop {
-        if !matches!(tty.read(&mut byte), Ok(1)) {
-            break Choice::Cancelled;
-        }
-        match key(byte[0], commands.len()) {
+        let Some(byte) = terminal.read_key() else { break Choice::Cancelled };
+        match key(byte, commands.len()) {
             Key::Pick(index) => break Choice::Picked(index),
             Key::Cancel => break Choice::Cancelled,
-            Key::Escape if !mode.more_follows() => break Choice::Cancelled,
-            Key::Escape => {
-                while mode.more_follows() && matches!(tty.read(&mut byte), Ok(1)) {}
-            }
+            Key::Escape if !terminal.more_follows() => break Choice::Cancelled,
+            Key::Escape => while terminal.more_follows() && terminal.read_key().is_some() {},
             Key::Ignore => {}
         }
     };
     // Clear the hint so the prompt that follows starts on a clean line.
-    let _ = tty.write_all(if styled { b"\r\x1b[2K" } else { b"\n" });
+    terminal.write(if styled { "\r\x1b[2K" } else { "\n" });
     choice
 }
 

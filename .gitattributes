@@ -1,0 +1,3 @@
+# The shell scripts are built into the program, and bash, zsh and fish stop
+# on the carriage returns a Windows checkout would otherwise add.
+* text=auto eol=lf
