@@ -2,6 +2,8 @@
 # Checks the shell setup in real interactive shells: that a suggested command
 # reaches the prompt (typed onto it in zsh and fish, one Up away in bash), that
 # it does not run until Enter is pressed, and that pipes still get plain output.
+# `manny update` and `manny setup` hand their commands over the same way, and
+# the setup commands are run for real, in a home folder made for the test.
 #
 # Each shell runs inside tmux and talks to tests/mock_api.py instead of the
 # real API. Needs tmux and python3, and tests whichever of bash, zsh and fish
@@ -77,6 +79,34 @@ line() {
     fi
 }
 
+# Checks that $2 appears nowhere on the screen.
+nowhere() {
+    if screen | grep -qF -- "$2"; then
+        echo "  FAIL  $1"
+        screen | sed 's/^/        | /'
+        failures=$((failures + 1))
+    else
+        echo "  ok    $1"
+    fi
+}
+
+# Checks something outside the terminal: the rest of the line is a command
+# that must succeed.
+check() {
+    local what=$1
+    shift
+    if "$@"; then
+        echo "  ok    $what"
+    else
+        echo "  FAIL  $what"
+        echo "        failed: $*"
+        failures=$((failures + 1))
+    fi
+}
+has_line() { grep -qxF -- "$2" "$1" 2>/dev/null; }
+absent() { [[ ! -e $1 ]]; }
+only_mine() { [[ $(ls -l "$1" | cut -c1-10) == -rw------- ]]; }
+
 fresh() {
     keys C-c
     keys C-u
@@ -92,12 +122,17 @@ start_shell() {
         zsh)  command="$1 -f"
               setup="PS1='$prompt'; alias myalias='echo alias ran in \$PWD'; eval \"\$(manny --shell-init zsh)\"" ;;
         fish) command="$1 --no-config"
-              setup="function fish_prompt; echo -n '$prompt'; end; alias myalias='echo alias ran in \$PWD'; manny --shell-init fish | source" ;;
+              # Without this, fish's guess at how a path goes on is on the screen too.
+              setup="function fish_prompt; echo -n '$prompt'; end; set -g fish_autosuggestion_enabled 0; alias myalias='echo alias ran in \$PWD'; manny --shell-init fish | source" ;;
     esac
     "${tmux[@]}" kill-server 2>/dev/null
-    "${tmux[@]}" new-session -d -s t -x 100 -y 30 -c "$work/cwd" \
-        "env PATH='$work/bin':\"\$PATH\" HOME='$work/home' TERM=xterm-256color MANNY_API_KEY=test \
-MANNY_BASE_URL=http://127.0.0.1:$(cat "$work/port") $command"
+    # Each shell starts in an empty home folder, for `manny setup` to fill.
+    rm -rf "$work/home"
+    mkdir -p "$work/home"
+    # Wide enough for the longest setup command to stay on one line.
+    "${tmux[@]}" new-session -d -s t -x 250 -y 30 -c "$work/cwd" \
+        "env -u XDG_CONFIG_HOME -u ZDOTDIR -u ANTHROPIC_API_KEY PATH='$work/bin':\"\$PATH\" HOME='$work/home' \
+TERM=xterm-256color MANNY_API_KEY=test MANNY_BASE_URL=http://127.0.0.1:$(cat "$work/port") $command"
     sleep 1
     keys "$setup" Enter
     sleep 0.5
@@ -163,6 +198,51 @@ run_checks() {
     keys Enter
     last_line "a new prompt after running it" "${prompt% }"
     line "your own shell runs it, alias and all" "alias ran in /tmp"
+
+    fresh "update"
+    keys "manny update" Enter
+    last_line "the update command lands on the prompt" "$(filled "$update_command")"
+
+    local rc=.zshrc init='eval "$(manny --shell-init zsh)"' forget_key='unset MANNY_API_KEY'
+    local add_line="printf '%s\\n' '$init' >> ~/$rc"
+    local save_key="(mkdir -p ~/.config/manny && cd ~/.config/manny && touch config && chmod 600 config && \
+read -rs 'key?Anthropic API key: ' && echo && printf 'api_key = %s\\n' \"\$key\" >> config)"
+    if [[ $shell_name == fish ]]; then
+        rc=.config/fish/config.fish init='manny --shell-init fish | source' forget_key='set -e MANNY_API_KEY'
+        add_line="printf '%s\\n' '$init' >> ~/$rc"
+        # fish may not have made its own folder yet.
+        [[ -d $work/home/.config/fish ]] || add_line="mkdir -p ~/.config/fish && $add_line"
+        save_key="begin; mkdir -p ~/.config/manny && touch ~/.config/manny/config && chmod 600 ~/.config/manny/config && \
+read -s -l -P 'Anthropic API key: ' key && printf 'api_key = %s\\n' \$key >> ~/.config/manny/config; end"
+    fi
+
+    fresh "setup"
+    keys "manny setup" Enter
+    last_line "setup puts the command for the startup line on the prompt" "$(filled "$add_line")"
+    line "after saying what it found" "  to do  ~/$rc does not load manny yet"
+    line "the key in the environment counts" "  ok     API key found in the environment variable MANNY_API_KEY"
+    check "nothing has changed yet" absent "$work/home/$rc"
+    keys Enter
+    last_line "Enter leaves a new prompt" "${prompt% }"
+    check "Enter adds the line to the startup file" has_line "$work/home/$rc" "$init"
+    keys "manny setup" Enter
+    last_line "setup again leaves the prompt empty" "${prompt% }"
+    line "and says everything is set up" "Everything is set up."
+
+    fresh "saving a key"
+    keys "$forget_key" Enter
+    keys "manny setup" Enter
+    last_line "without a key, setup puts the command that asks for one on the prompt" "$(filled "$save_key")"
+    keys Enter
+    last_line "Enter asks for the key" "Anthropic API key:"
+    keys "sk-ant-made-up" Enter
+    last_line "a new prompt after the key" "${prompt% }"
+    nowhere "the key is not shown" "sk-ant-made-up"
+    check "the key is saved" has_line "$work/home/.config/manny/config" "api_key = sk-ant-made-up"
+    check "in a file only you can read" only_mine "$work/home/.config/manny/config"
+    keys "manny setup" Enter
+    last_line "setup again leaves the prompt empty" "${prompt% }"
+    line "and finds the saved key" "  ok     API key found in ~/.config/manny/config"
 }
 
 # bash prints the command and adds it to history, one Up away.
@@ -241,7 +321,56 @@ run_bash_checks() {
     line "the command is printed" "echo asked: show disk usage"
     line "and nothing stray is shown" '^[[0n' no
     keys "unset PROMPT_COMMAND" Enter
+
+    fresh "update"
+    keys "manny update" Enter
+    last_line "a new prompt follows" "${prompt% }"
+    line "the update command is printed" "$update_command"
+    line "with the hint" "Press Up to edit or run it."
+    keys Up
+    last_line "Up brings the update command to the prompt" "$(filled "$update_command")"
+
+    local init='eval "$(manny --shell-init bash)"' load_rc='[ -r ~/.bashrc ] && . ~/.bashrc'
+    local add_lines="printf '%s\\n' '$init' >> ~/.bashrc && printf '%s\\n' '$load_rc' >> ~/.bash_profile"
+    local save_key="(mkdir -p ~/.config/manny && cd ~/.config/manny && touch config && chmod 600 config && \
+read -rsp 'Anthropic API key: ' key && echo && printf 'api_key = %s\\n' \"\$key\" >> config)"
+
+    fresh "setup"
+    keys "manny setup" Enter
+    last_line "a new prompt follows" "${prompt% }"
+    line "setup says what it found" "  to do  ~/.bashrc does not load manny yet"
+    line "the key in the environment counts" "  ok     API key found in the environment variable MANNY_API_KEY"
+    line "the command for the startup lines is printed" "$add_lines"
+    check "nothing has changed yet" absent "$work/home/.bashrc"
+    keys Up
+    last_line "Up brings it to the prompt" "$(filled "$add_lines")"
+    keys Enter
+    last_line "Enter leaves a new prompt" "${prompt% }"
+    check "Enter adds the line to ~/.bashrc" has_line "$work/home/.bashrc" "$init"
+    check "and has the login file load ~/.bashrc" has_line "$work/home/.bash_profile" "$load_rc"
+    keys "manny setup" Enter
+    last_line "a new prompt after setup again" "${prompt% }"
+    line "which says everything is set up" "Everything is set up."
+
+    fresh "saving a key"
+    keys "unset MANNY_API_KEY" Enter
+    keys "manny setup" Enter
+    last_line "a new prompt follows" "${prompt% }"
+    line "without a key, setup prints the command that asks for one" "$save_key"
+    keys Up Enter
+    last_line "Up and Enter ask for the key" "Anthropic API key:"
+    keys "sk-ant-made-up" Enter
+    last_line "a new prompt after the key" "${prompt% }"
+    nowhere "the key is not shown" "sk-ant-made-up"
+    check "the key is saved" has_line "$work/home/.config/manny/config" "api_key = sk-ant-made-up"
+    check "in a file only you can read" only_mine "$work/home/.config/manny/config"
+    keys "manny setup" Enter
+    last_line "a new prompt after setup again" "${prompt% }"
+    line "which finds the saved key" "  ok     API key found in ~/.config/manny/config"
 }
+
+# What `manny update` gives depends on where this binary was built.
+update_command=$(HOME="$work/home" "$work/bin/manny" update)
 
 shells=("$@")
 [[ ${#shells[@]} -gt 0 ]] || shells=(bash zsh fish)

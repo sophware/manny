@@ -4,6 +4,7 @@
 //! to stdout and everything else to stderr, so `$(manny ...)` is safe to use.
 
 mod pick;
+mod setup;
 
 use std::env;
 use std::ffi::OsStr;
@@ -24,11 +25,14 @@ const MAX_TOKENS: u32 = 4096;
 /// The picker takes one keypress per choice, so the list stops at 9.
 const MAX_CHOICES: usize = 9;
 
+/// `{INSTALL}` and `{UPDATE}` stand for commands that `help` fills in.
 const HELP: &str = "\
 manny: ask in plain words, get the shell command
 
 USAGE:
     manny [OPTIONS] <what you want to do>
+    manny setup     Check this machine and give the command for what is missing
+    manny update    Give the command that updates manny
 
 EXAMPLE:
     manny show disk usage of each folder here, biggest first
@@ -43,13 +47,37 @@ OPTIONS:
     -h, --help             Show this help
     -V, --version          Show the version
 
-SHELL SETUP (optional), one line in your shell's startup file:
+INSTALL on a new machine:
+    1. A C compiler:
+           sudo apt install build-essential     (Debian, Ubuntu)
+           xcode-select --install               (macOS)
+    2. Rust, then open a new terminal:
+           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+    3. manny:
+           {INSTALL}
+    4. Your startup files and API key:
+           manny setup
+       It checks them and gives you the command for what is missing. Run
+       that, and repeat until it says everything is set up. If `manny` is
+       not found yet, start it as ~/.cargo/bin/manny setup
+
+UPDATE:
+    manny update
+    It gives you the command for the way this copy was installed:
+        {UPDATE}
+    Open a new terminal afterwards to load the new shell setup.
+
+SHELL SETUP, one line in your shell's startup file (`manny setup` checks it):
     ~/.bashrc                     eval \"$(manny --shell-init bash)\"
     ~/.zshrc                      eval \"$(manny --shell-init zsh)\"
     ~/.config/fish/config.fish    manny --shell-init fish | source
+bash also needs its login file (~/.bash_profile) to load ~/.bashrc, because
+ssh and every new terminal window on macOS read only that one:
+    [ -r ~/.bashrc ] && . ~/.bashrc
 After that, `manny <request>` puts the command on your prompt (zsh, fish)
 or in your history, one Up away (bash), and Ctrl+G turns the words already
-on your prompt into a command.
+on your prompt into a command. `manny setup` and `manny update` hand over
+their commands the same way.
 
 API KEY (first one found wins):
     MANNY_API_KEY, then ANTHROPIC_API_KEY, then `api_key = ...` in
@@ -57,7 +85,12 @@ API KEY (first one found wins):
 
 The config file may also set `model = ...`. MANNY_MODEL overrides it.
 MANNY_TIMING=1 also prints how long the answer took and what it used.
+To ask about the word `setup` or `update` alone, put -- before it.
 manny only prints commands. It never runs them.";
+
+fn help() -> String {
+    HELP.replace("{INSTALL}", setup::INSTALL).replace("{UPDATE}", &setup::update_command())
+}
 
 /// What went wrong, with the exit code that tells scripts which kind it was.
 #[derive(Debug)]
@@ -140,6 +173,11 @@ enum Invocation {
     Version,
     /// Print the setup script for the named shell.
     ShellInit(String),
+    /// Print the command that updates this copy of manny.
+    Update,
+    /// Check the startup files and API key, for the named shell or the one
+    /// manny was started from.
+    Setup(Option<setup::Shell>),
     Ask { question: String, model: Option<String>, choices: usize },
 }
 
@@ -203,6 +241,19 @@ fn parse_args(args: &[String]) -> Result<Cli, Failure> {
             )));
         }
         i += 1;
+    }
+    // A word that is the whole request is a subcommand. After `--` it is a
+    // question like any other.
+    if !options_done {
+        let invocation = match words.as_slice() {
+            ["update"] => Some(Invocation::Update),
+            ["setup"] => Some(Invocation::Setup(None)),
+            ["setup", shell] => setup::Shell::from_name(shell).map(|shell| Invocation::Setup(Some(shell))),
+            _ => None,
+        };
+        if let Some(invocation) = invocation {
+            return Ok(Cli { invocation, pick });
+        }
     }
     let question = words.join(" ").trim().to_string();
     if question.is_empty() {
@@ -645,6 +696,50 @@ fn ask(
     extract_command(&response)
 }
 
+/// `manny setup`: says what is in place on stderr, and prints the command
+/// for the first thing that is missing on stdout, where the shell setup
+/// picks it up like any suggested command.
+fn run_setup(named: Option<setup::Shell>, from_shell_setup: bool) -> Result<(), Failure> {
+    let shell = named.or_else(setup::detect_shell).ok_or_else(|| {
+        Failure::usage("could not tell which shell you use. Say which: manny setup bash (or zsh, or fish)")
+    })?;
+    let key_in_env = ["MANNY_API_KEY", "ANTHROPIC_API_KEY"].into_iter().find(|name| env_nonempty(name).is_some());
+    let machine = setup::look(shell, config_path(), key_in_env, load_config().api_key.is_some())
+        .ok_or_else(|| Failure::config("HOME is not set, so there are no startup files to check"))?;
+    let plan = setup::plan(&machine);
+
+    eprintln!("manny setup, for {}:", shell.name());
+    for (done, what) in &plan.checks {
+        eprintln!("  {}  {what}", if *done { "ok   " } else { "to do" });
+    }
+    // Run straight from a terminal, not through the shell setup, which has
+    // its own way of handing the command over.
+    // SAFETY: isatty only looks at the descriptor it is given.
+    let bare = !from_shell_setup && unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
+    let Some(step) = plan.steps.first() else {
+        if plan.checks.iter().all(|(done, _)| *done) {
+            eprintln!("Everything is set up.");
+        } else {
+            // A line that has to go above another cannot be added by a command.
+            eprintln!("What is left is for you to do by hand.");
+        }
+        if bare {
+            eprintln!("This terminal has not loaded the shell setup. Open a new one to use it.");
+        }
+        return Ok(());
+    };
+    if plan.steps.len() > 1 {
+        eprintln!("Step 1 of {}. {} Then run `manny setup` again.", plan.steps.len(), step.about);
+    } else {
+        eprintln!("{}", step.about);
+    }
+    println!("{}", step.command);
+    if bare {
+        eprintln!("Copy that line and run it. Nothing has changed yet.");
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Failure> {
     let started = Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -654,7 +749,7 @@ fn run() -> Result<(), Failure> {
     let inform = |text: &str| if cli.pick { eprintln!("{text}") } else { println!("{text}") };
     let (question, model_flag, choices) = match cli.invocation {
         Invocation::Help => {
-            inform(HELP);
+            inform(&help());
             return Ok(());
         }
         Invocation::Version => {
@@ -665,6 +760,11 @@ fn run() -> Result<(), Failure> {
             inform(shell_init(&shell)?.trim_end());
             return Ok(());
         }
+        Invocation::Update => {
+            println!("{}", setup::update_command());
+            return Ok(());
+        }
+        Invocation::Setup(shell) => return run_setup(shell, cli.pick),
         Invocation::Ask { question, model, choices } => (question, model, choices),
     };
 
@@ -796,6 +896,28 @@ mod tests {
             assert!(shell_init(shell).unwrap().contains("command manny --pick"));
         }
         assert_eq!(shell_init("tcsh").unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn update_and_setup_are_subcommands_only_as_the_whole_request() {
+        let invocation = |words: &[&str]| parse_args(&args(words)).unwrap().invocation;
+        assert_eq!(invocation(&["update"]), Invocation::Update);
+        assert_eq!(invocation(&["setup"]), Invocation::Setup(None));
+        assert_eq!(invocation(&["setup", "zsh"]), Invocation::Setup(Some(setup::Shell::Zsh)));
+        // The shell setup passes --pick along.
+        assert_eq!(parse_args(&args(&["--pick", "update"])).unwrap(), Cli { invocation: Invocation::Update, pick: true });
+        // Anything longer, or anything after `--`, is a question.
+        assert_eq!(parse_args(&args(&["update", "all", "packages"])).unwrap(), asking("update all packages", None, 1, false));
+        assert_eq!(parse_args(&args(&["setup", "nginx"])).unwrap(), asking("setup nginx", None, 1, false));
+        assert_eq!(parse_args(&args(&["--", "update"])).unwrap(), asking("update", None, 1, false));
+    }
+
+    #[test]
+    fn help_covers_installing_and_updating() {
+        let help = help();
+        assert!(help.contains("INSTALL on a new machine:") && help.contains(setup::INSTALL));
+        assert!(help.contains("UPDATE:") && help.contains(&setup::update_command()));
+        assert!(!help.contains('{'), "a placeholder was left in:\n{help}");
     }
 
     #[test]
